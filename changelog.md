@@ -118,6 +118,14 @@ one explicit scheduler configuration (`CSRConfig`) in place of
 - The Numba exit gate covers CUDA callbacks as well as CPU callbacks.
 - Built-in CUDA headers live in `brainevent/include/brainevent/`. They are
   part of the kernel cache key and ship in the wheel.
+- Numba CPU kernels skip the Python trampoline after their first call. The
+  first successful call of a target compiles a numba `cfunc` for the dtypes
+  and ranks it saw, and later calls with those buffers run the kernel from
+  it. These calls no longer hold the GIL, so XLA can run independent kernel
+  calls at the same time. Other calls, parallel kernels and float16/bfloat16
+  buffers still use the Python path. A kernel that raises in the compiled
+  entry prints its exception, and the call fails with an XLA error. The
+  kernel is not run again (#228).
 
 ### Removed
 

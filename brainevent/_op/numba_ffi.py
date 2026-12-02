@@ -5,6 +5,7 @@
 import atexit
 import ctypes
 import enum
+import functools
 import importlib.util
 import os
 import re
@@ -204,11 +205,12 @@ def _register_exit_guard() -> None:
             _EXIT_GUARD_REGISTERED = True
 
 
-def _guard_ffi_callback(callback) -> int:
+def _guard_ffi_callback(callback, native: Optional[tuple] = None) -> int:
     """Return a native entry that cannot call ctypes after the exit guard.
 
     Used by the Numba CPU and CUDA handlers alike: both targets are ctypes
-    trampolines behind the same XLA FFI call frame.
+    trampolines behind the same XLA FFI call frame. ``native`` is passed to
+    :meth:`_FfiCallbackGate.wrap`.
     """
     from brainevent._op._numba_callback_gate import _FfiCallbackGate
 
@@ -227,7 +229,7 @@ def _guard_ffi_callback(callback) -> int:
             if _FFI_CALLBACK_GATES.closed:
                 gate.close(timeout=0)  # created after the exit guard: admit nothing
             _FFI_CALLBACK_GATES.append(gate)
-        return _FFI_CALLBACK_GATES[0].wrap(callback)
+        return _FFI_CALLBACK_GATES[0].wrap(callback, native=native)
 
 
 def _detect_xla_ffi_api_version() -> Tuple[int, int]:
@@ -966,11 +968,24 @@ class NumbaCpuFfiHandler:
 
         # Create the ctypes callback - must be stored as an attribute to prevent GC
         self._callback = _FFI_CALLBACK_TYPE(self._ffi_callback)
+        # The compiled entry (#228): None until the first successful call
+        # builds it, False if this target has none. The gate tries the slot's
+        # entry before the Python callback; both must live as long as XLA.
+        self._native = None
+        self._native_slot = ctypes.c_uint64(0)
+        self._native_error = XLA_FFI_Error_Create_Args(
+            struct_size=ctypes.sizeof(XLA_FFI_Error_Create_Args),
+            extension_start=None,
+            message=f'Numba CPU kernel {name!r} raised; numba printed the exception to stderr'.encode(),
+            errc=int(XLA_FFI_Error_Code.INTERNAL),
+        )
         # The target calls into Python: wait for in-flight executions at exit,
         # and keep the CPU client out of finalization (#259).
         _register_exit_guard()
         _hold_cpu_client()
-        self._callback_address = _guard_ffi_callback(self._callback)
+        self._callback_address = _guard_ffi_callback(
+            self._callback, native=(self._native_slot, self._native_error)
+        )
 
         # Register as an FFI target (typed FFI api_version=1 is the default in JAX 0.9+)
         _warn_if_untested_jax()
@@ -1010,7 +1025,7 @@ class NumbaCpuFfiHandler:
 
             # Extract input buffers
             n_inputs = call_frame.args.size
-            input_arrays = []
+            input_arrays, input_specs = [], []
             for i in range(n_inputs):
                 buf_ptr = ctypes.cast(
                     call_frame.args.args[i], POINTER(XLA_FFI_Buffer)
@@ -1018,10 +1033,11 @@ class NumbaCpuFfiHandler:
                 shape = tuple(buf_ptr.dims[d] for d in range(buf_ptr.rank))
                 dtype = resolve_buffer_dtype(buf_ptr.dtype, self.input_dtypes[i])
                 input_arrays.append(_numpy_from_buffer(buf_ptr.data, shape, dtype))
+                input_specs.append((buf_ptr.dtype, buf_ptr.rank))
 
             # Extract output buffers
             n_outputs = call_frame.rets.size
-            output_arrays = []
+            output_arrays, output_specs = [], []
             for i in range(n_outputs):
                 buf_ptr = ctypes.cast(
                     call_frame.rets.rets[i], POINTER(XLA_FFI_Buffer)
@@ -1029,11 +1045,14 @@ class NumbaCpuFfiHandler:
                 shape = tuple(buf_ptr.dims[d] for d in range(buf_ptr.rank))
                 dtype = resolve_buffer_dtype(buf_ptr.dtype, self.output_dtypes[i])
                 output_arrays.append(_numpy_from_buffer(buf_ptr.data, shape, dtype))
+                output_specs.append((buf_ptr.dtype, buf_ptr.rank))
 
             # Call the numba kernel.  No global lock is held: every call works
             # only on its own call-local input/output arrays, so concurrent XLA
             # worker threads cannot race here (H7).
             self.kernel(*input_arrays, *output_arrays)
+            if self._native is None:
+                self._build_native(tuple(input_specs), tuple(output_specs))
 
         except Exception as exc:  # noqa: BLE001 - surfaced to XLA as an FFI error
             traceback.print_exc()
@@ -1055,6 +1074,122 @@ class NumbaCpuFfiHandler:
             )
 
         return None  # success
+
+    def _build_native(self, input_specs, output_specs) -> None:
+        """Compile the entry for one call's buffers and publish it to the gate.
+
+        Parameters
+        ----------
+        input_specs, output_specs : tuple of (int, int)
+            The XLA dtype code and rank of each buffer of a successful call.
+
+        Notes
+        -----
+        Runs once per handler. A kernel the entry cannot call stays on the
+        Python path: parallel kernels, because the GIL is what keeps their
+        launches from overlapping (the workqueue threading layer aborts on
+        concurrent launches), and buffers of dtypes numba cannot view.
+        """
+        # shortcut: one entry per target, for the first call's dtypes and ranks;
+        # other calls of the target take the Python path. Build one entry per
+        # signature if a target is called with mixed signatures in hot loops.
+        self._native = False
+        options = getattr(self.kernel, 'targetoptions', None)
+        if (
+            options is None
+            or options.get('parallel')
+            or ctypes.sizeof(c_void_p) != 8
+            or any(code not in _NATIVE_DTYPE_CODES for code, _ in input_specs + output_specs)
+        ):
+            return
+        try:
+            entry = _compile_native_entry(self.kernel, input_specs, output_specs)
+        except Exception:  # noqa: BLE001 - the Python path stays correct
+            return
+        self._native = entry  # keeps the compiled code alive
+        self._native_slot.value = entry.address
+
+
+# XLA dtype codes the compiled entry views; numba has no float16/bfloat16 arrays.
+_NATIVE_DTYPE_CODES = frozenset(_XLA_FFI_DTYPE_TO_NUMPY) - {10, 16}
+
+
+def _compile_native_entry(kernel, input_specs, output_specs):
+    """Compile ``int64 entry(int64 frame)``, which calls *kernel* without Python.
+
+    The entry returns 1 before touching any buffer unless the frame has
+    exactly the given buffers (XLA dtype code and rank each) and no metadata
+    query; then it calls *kernel* on views of the buffers and returns 2. A
+    numba cfunc returns 0 when the kernel raised.
+    """
+    import numba
+
+    _pointer, _word, _int = _native_helpers()
+    args = XLA_FFI_CallFrame.args.offset
+    rets = XLA_FFI_CallFrame.rets.offset
+    lines = [
+        'def entry(frame):',
+        f'    ext = _word(frame + {XLA_FFI_CallFrame.extension_start.offset})',
+        '    while ext != 0:',
+        f'        if _int(ext + {XLA_FFI_Extension_Base.type.offset}) == {int(XLA_FFI_Extension_Type.Metadata)}:',
+        '            return 1',
+        f'        ext = _word(ext + {XLA_FFI_Extension_Base.next.offset})',
+        f'    if _word(frame + {args + XLA_FFI_Args.size.offset}) != {len(input_specs)}:',
+        '        return 1',
+        f'    if _word(frame + {rets + XLA_FFI_Rets.size.offset}) != {len(output_specs)}:',
+        '        return 1',
+        f'    args = _word(frame + {args + XLA_FFI_Args.args.offset})',
+        f'    rets = _word(frame + {rets + XLA_FFI_Rets.rets.offset})',
+    ]
+    buffers = [('args', i) for i in range(len(input_specs))] + [('rets', i) for i in range(len(output_specs))]
+    views = []
+    for n, ((table, i), (code, rank)) in enumerate(zip(buffers, input_specs + output_specs)):
+        lines += [
+            f'    b{n} = _word({table} + {8 * i})',
+            f'    if _int(b{n} + {XLA_FFI_Buffer.dtype.offset}) != {code}:',
+            '        return 1',
+            f'    if _word(b{n} + {XLA_FFI_Buffer.rank.offset}) != {rank}:',
+            '        return 1',
+        ]
+        dims = ''.join(f'_word(d{n} + {8 * d}), ' for d in range(rank))
+        data = f'_pointer(_word(b{n} + {XLA_FFI_Buffer.data.offset}))'
+        views += [
+            f'    d{n} = _word(b{n} + {XLA_FFI_Buffer.dims.offset})',
+            # A rank-0 buffer is viewed as one element, then as a 0-d array.
+            f'    x{n} = numba.carray({data}, ({dims or "1,"}), D{code})' + ('' if rank else '.reshape(())'),
+        ]
+    lines += views + [f'    kernel({", ".join(f"x{n}" for n in range(len(buffers)))})', '    return 2']
+    namespace = {
+        'numba': numba, '_pointer': _pointer, '_word': _word, '_int': _int, 'kernel': kernel,
+        **{f'D{code}': _XLA_FFI_DTYPE_TO_NUMPY[code] for code in _NATIVE_DTYPE_CODES},
+    }
+    exec('\n'.join(lines), namespace)
+    return numba.cfunc(numba.types.int64(numba.types.int64))(namespace['entry'])
+
+
+@functools.lru_cache(maxsize=None)
+def _native_helpers():
+    """Numba helpers that view an address as a pointer, an int64 or an int32."""
+    import numba
+    from numba import types
+    from numba.extending import intrinsic
+
+    @intrinsic
+    def _pointer(typingctx, address):
+        def codegen(context, builder, signature, args):
+            return builder.inttoptr(args[0], context.get_value_type(types.voidptr))
+
+        return types.voidptr(types.int64), codegen
+
+    @numba.njit
+    def _word(address):
+        return numba.carray(_pointer(address), (1,), np.int64)[0]
+
+    @numba.njit
+    def _int(address):
+        return numba.carray(_pointer(address), (1,), np.int32)[0]
+
+    return _pointer, _word, _int
 
 
 def _ensure_sequence(outs: OutType):
