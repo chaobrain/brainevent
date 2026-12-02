@@ -68,3 +68,53 @@ def test_wrapped_entry_rejects_calls_after_close():
     gate.close(timeout=0)
     assert entry(None) is None  # a null frame has no error API: plain rejection
     assert len(calls) == 1 and state.value == 1
+
+
+def _native_error_args():
+    return XLA_FFI_Error_Create_Args(
+        struct_size=ctypes.sizeof(XLA_FFI_Error_Create_Args),
+        extension_start=None, message=b'test kernel raised', errc=13,
+    )
+
+
+def test_wrapped_entry_calls_the_native_entry_in_the_slot_before_python():
+    calls, codes = [], [2]
+    callback = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(lambda frame: calls.append('python') or None)
+    native = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(lambda frame: calls.append('native') or codes[0])
+    slot = ctypes.c_uint64(0)
+    gate, state = _gate()
+    entry = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(
+        gate.wrap(callback, native=(slot, _native_error_args()))
+    )
+    assert entry(None) is None and calls == ['python']  # an empty slot goes to Python
+    slot.value = ctypes.cast(native, ctypes.c_void_p).value
+    calls.clear()
+    assert entry(None) is None and calls == ['native']  # 2: the native entry ran the kernel
+    codes[0] = 1
+    calls.clear()
+    assert entry(None) is None and calls == ['native', 'python']  # 1: not handled
+    assert state.value == 0
+
+
+def test_a_native_entry_that_raised_returns_an_xla_error_without_python():
+    # 0 is what a numba cfunc returns when the kernel raised; rerunning the
+    # kernel in Python could see buffers an in-place kernel already wrote.
+    calls, errors = [], []
+    callback = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(lambda frame: calls.append('python') or None)
+    native = ctypes.CFUNCTYPE(ctypes.c_int64, ctypes.c_int64)(lambda frame: 0)
+
+    def error_create(args):
+        errors.append((args.contents.message, args.contents.errc))
+        return 0xE0
+
+    api = XLA_FFI_Api()
+    api.XLA_FFI_Error_Create = type(api.XLA_FFI_Error_Create)(error_create)
+    frame = XLA_FFI_CallFrame(api=ctypes.addressof(api))
+    slot = ctypes.c_uint64(ctypes.cast(native, ctypes.c_void_p).value)
+    gate, state = _gate()
+    entry = ctypes.CFUNCTYPE(ctypes.c_void_p, ctypes.c_void_p)(
+        gate.wrap(callback, native=(slot, _native_error_args()))
+    )
+    assert entry(ctypes.addressof(frame)) == 0xE0
+    assert errors == [(b'test kernel raised', 13)] and calls == []
+    assert state.value == 0

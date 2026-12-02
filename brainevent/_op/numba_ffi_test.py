@@ -4,6 +4,7 @@
 
 """Tests for Numba CPU FFI integration with JAX."""
 
+import contextlib
 import ctypes
 from ctypes import POINTER
 import gc
@@ -2003,3 +2004,140 @@ class TestExitGuard:
     def test_wait_survives_live_arrays_failure(self):
         with mock.patch.object(numba_ffi.jax, 'live_arrays', side_effect=RuntimeError('no backend')):
             numba_ffi._wait_for_inflight_executions()  # must not raise during interpreter exit
+
+
+# --- #228: after its first call, a target runs its kernel without entering Python
+
+def _native_target(name, kernel, ins, outs):
+    """Register *kernel* as target *name*; return its handler and a caller."""
+    handler = NumbaCpuFfiHandler(
+        name=name,
+        kernel=kernel,
+        input_dtypes=tuple(np.dtype(x.dtype) for x in ins),
+        output_dtypes=tuple(np.dtype(o.dtype) for o in outs),
+    )
+    return handler, jax.ffi.ffi_call(name, outs)
+
+
+@contextlib.contextmanager
+def _python_calls(handler):
+    """Record the kernel calls that go through the Python trampoline."""
+    calls, kernel = [], handler.kernel
+    with mock.patch.object(handler, 'kernel', lambda *args: calls.append(len(args)) or kernel(*args)):
+        yield calls
+
+
+class TestNativeEntry:
+    """The compiled entry gives the Python path's results and falls back to it."""
+
+    @staticmethod
+    def _first_and_second(name, kernel, ins, outs):
+        handler, call = _native_target(name, kernel, ins, outs)
+        first = jax.block_until_ready(call(*ins))  # the Python path, which builds the entry
+        assert handler._native_slot.value != 0
+        with _python_calls(handler) as calls:
+            second = jax.block_until_ready(call(*ins))
+        assert calls == []  # the second call never entered Python
+        return handler, call, first, second
+
+    @pytest.mark.parametrize('dtype', [
+        np.bool_, np.int8, np.int16, np.int32, np.int64, np.uint8, np.uint16, np.uint32, np.uint64,
+        np.float32, np.float64, np.complex64, np.complex128,
+    ])
+    def test_each_accepted_dtype_matches_the_python_path(self, dtype):
+        import numba
+
+        @numba.njit
+        def reverse(x, out):
+            out[...] = x[::-1]
+
+        x = np.arange(7) * 3 % 5
+        x = (x + 1j * x if np.issubdtype(dtype, np.complexfloating) else x).astype(dtype)
+        with brainstate.environ.context(precision=64):  # keeps the 64-bit dtypes
+            x = jnp.asarray(x)
+            _, _, first, second = self._first_and_second(
+                f'test_native_dtype_{np.dtype(dtype).name}', reverse, [x],
+                [jax.ShapeDtypeStruct(x.shape, x.dtype)],
+            )
+        assert second[0].dtype == dtype
+        np.testing.assert_array_equal(first[0], np.asarray(x)[::-1])
+        np.testing.assert_array_equal(second[0], first[0])
+
+    def test_scalars_empty_buffers_many_dimensions_and_outputs_match_the_python_path(self):
+        import numba
+
+        @numba.njit(fastmath=True)
+        def mixed(w, s, empty, total, scaled):
+            acc = np.float32(0)
+            for v in w.ravel():
+                acc += v
+            total[0] = acc * s[()] + empty.size
+            scaled[...] = w * s[()]
+
+        w = jnp.asarray(np.random.default_rng(0).standard_normal((3, 4, 5)).astype(np.float32))
+        s = jnp.asarray(np.float32(1.7))
+        empty = jnp.zeros((0, 2), jnp.int32)
+        outs = [jax.ShapeDtypeStruct((1,), jnp.float32), jax.ShapeDtypeStruct(w.shape, jnp.float32)]
+        _, _, first, second = self._first_and_second('test_native_mixed', mixed, [w, s, empty], outs)
+        for a, b in zip(first, second):
+            np.testing.assert_array_equal(a, b)  # bit for bit: the same compiled kernel
+        np.testing.assert_allclose(first[1], np.asarray(w) * np.float32(1.7), rtol=1e-6)
+
+    def test_a_call_of_another_rank_takes_the_python_path(self):
+        import numba
+
+        @numba.njit
+        def plus_one(x, out):
+            out[...] = x + 1
+
+        x = jnp.arange(6, dtype=jnp.float32)
+        handler, _, _, _ = self._first_and_second(
+            'test_native_rank', plus_one, [x], [jax.ShapeDtypeStruct(x.shape, x.dtype)],
+        )
+        longer, square = jnp.arange(10, dtype=jnp.float32), x.reshape(2, 3)
+        with _python_calls(handler) as calls:
+            # A new shape compiles a new program, whose metadata query passes the entry.
+            (y1,) = jax.ffi.ffi_call('test_native_rank', [jax.ShapeDtypeStruct(longer.shape, longer.dtype)])(longer)
+            jax.block_until_ready(y1)
+            assert calls == []
+            (y2,) = jax.ffi.ffi_call('test_native_rank', [jax.ShapeDtypeStruct(square.shape, square.dtype)])(square)
+            jax.block_until_ready(y2)
+        assert calls == [2]  # the entry was built for rank 1
+        np.testing.assert_array_equal(y1, np.asarray(longer) + 1)
+        np.testing.assert_array_equal(y2, np.asarray(square) + 1)
+
+    @pytest.mark.filterwarnings('ignore::pytest.PytestUnraisableExceptionWarning')  # numba prints the exception
+    def test_a_kernel_that_raises_on_the_entry_reports_an_xla_error_without_a_rerun(self):
+        import numba
+
+        @numba.njit
+        def checked(x, out):
+            out[...] = x
+            if x[0] < 0:
+                raise ValueError('negative input')
+
+        x = jnp.arange(4, dtype=jnp.float32)
+        handler, call, _, _ = self._first_and_second(
+            'test_native_raises', checked, [x], [jax.ShapeDtypeStruct(x.shape, x.dtype)],
+        )
+        with _python_calls(handler) as calls, pytest.raises(Exception, match='test_native_raises'):
+            jax.block_until_ready(call(-x - 1))
+        assert calls == []  # a rerun could see buffers an in-place kernel already wrote
+
+    def test_parallel_kernels_stay_on_the_python_path(self):
+        import numba
+
+        @numba.njit(parallel=True)
+        def parallel_copy(x, out):
+            for i in numba.prange(out.size):
+                out[i] = x[i]
+
+        x = jnp.arange(8, dtype=jnp.float32)
+        handler, call = _native_target(
+            'test_native_parallel', parallel_copy, [x], [jax.ShapeDtypeStruct(x.shape, x.dtype)],
+        )
+        jax.block_until_ready(call(x))
+        with _python_calls(handler) as calls:
+            (y,) = jax.block_until_ready(call(x))
+        assert handler._native_slot.value == 0 and calls == [2]
+        np.testing.assert_array_equal(y, x)

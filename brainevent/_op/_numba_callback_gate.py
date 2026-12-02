@@ -16,8 +16,9 @@ class _FfiCallbackGate:
     Wraps the ctypes trampolines of the Numba CPU and CUDA FFI targets; both
     use the same XLA FFI call frame. The owner must outlive interpreter
     finalization: its engine owns executable code and its state, error
-    arguments, and callbacks are embedded as raw addresses in that code. The
-    caller is responsible for retaining the owner.
+    arguments, callbacks and native entry slots are embedded as raw addresses
+    in that code; ``callbacks`` retains what each ``wrap`` embedded. The caller
+    is responsible for retaining the owner.
     """
 
     def __init__(
@@ -102,8 +103,21 @@ class _FfiCallbackGate:
             )
         return address
 
-    def wrap(self, callback: Any) -> int:
-        """Return a native FFI target that admits calls through this gate."""
+    def wrap(self, callback: Any, native: Optional[tuple] = None) -> int:
+        """Return a native FFI target that admits calls through this gate.
+
+        Parameters
+        ----------
+        callback : ctypes function
+            The Python trampoline ``void *callback(XLA_FFI_CallFrame *)``.
+        native : tuple of (ctypes.c_uint64, XLA_FFI_Error_Create_Args), optional
+            A slot that may hold the address of a compiled entry
+            ``int64 entry(int64 frame)``, and the error to report when that
+            entry returns 0. An admitted call tries a non-null entry first.
+            The entry returns 2 when it ran the kernel, 1 when it did not
+            handle the call (``callback`` then runs), and 0 when the kernel
+            raised (the call fails with the error; ``callback`` does not run).
+        """
         callback_address = ctypes.cast(callback, ctypes.c_void_p).value
         if callback_address is None:
             raise ValueError('CPU callback gate cannot wrap a null callback.')
@@ -119,11 +133,7 @@ class _FfiCallbackGate:
             frame = function.args[0]
             entry = function.append_basic_block('entry')
             admitted = function.append_basic_block('admitted')
-            closed = function.append_basic_block('closed')
-            read_api = function.append_basic_block('read_api')
-            read_error_create = function.append_basic_block('read_error_fn')
-            create_error = function.append_basic_block('create_error')
-            closed_null = function.append_basic_block('closed_null')
+            python = function.append_basic_block('python')
 
             # A separate enabled flag and counter would have a check/increment
             # race. One atomic word linearizes admission against closing: bit
@@ -136,9 +146,48 @@ class _FfiCallbackGate:
                 '!=', builder.and_(previous, ir.Constant(i64, 1)),
                 ir.Constant(i64, 0)
             )
-            builder.cbranch(was_closed, closed, admitted)
+            builder.cbranch(
+                was_closed,
+                self._error_return(function, frame, self._error_args),
+                admitted,
+            )
 
             builder.position_at_end(admitted)
+            if native is None:
+                builder.branch(python)
+            else:
+                slot, native_error_args = native
+                try_native = function.append_basic_block('try_native')
+                native_done = function.append_basic_block('native_done')
+                slot_pointer = self._pointer_constant(
+                    ctypes.addressof(slot), i64.as_pointer()
+                )
+                native_address = builder.load_atomic(slot_pointer, 'acquire', 8)
+                builder.cbranch(
+                    builder.icmp_unsigned('==', native_address, ir.Constant(i64, 0)),
+                    python, try_native
+                )
+
+                builder.position_at_end(try_native)
+                native_type = ir.FunctionType(i64, [i64])
+                code = builder.call(
+                    builder.inttoptr(native_address, native_type.as_pointer()),
+                    [builder.ptrtoint(frame, i64)],
+                )
+                switch = builder.switch(
+                    code,
+                    self._error_return(function, frame, native_error_args),
+                )
+                switch.add_case(ir.Constant(i64, 2), native_done)
+                switch.add_case(ir.Constant(i64, 1), python)
+
+                builder.position_at_end(native_done)
+                builder.atomic_rmw(
+                    'sub', self._state_pointer, ir.Constant(i64, 2), 'seq_cst'
+                )
+                builder.ret(zero_pointer)
+
+            builder.position_at_end(python)
             original = builder.inttoptr(
                 ir.Constant(self._pointer_integer, callback_address),
                 function_type.as_pointer()
@@ -149,68 +198,78 @@ class _FfiCallbackGate:
             )
             builder.ret(result)
 
-            # This path must be entirely native: even constructing arguments
-            # for a ctypes callback would first enter PyGILState_Ensure(). Use
-            # XLA's own C error API so a later atexit caller cannot receive an
-            # successful result whose output buffers were not filled.
-            builder.position_at_end(closed)
-            builder.cbranch(
-                builder.icmp_unsigned('==', frame, zero_pointer),
-                closed_null, read_api
-            )
-
-            builder.position_at_end(read_api)
-            api_slot = builder.gep(
-                frame,
-                [ir.Constant(self._pointer_integer, self._frame_api_offset)],
-            )
-            api = builder.load(builder.bitcast(api_slot, pointer.as_pointer()))
-            builder.cbranch(
-                builder.icmp_unsigned('==', api, zero_pointer),
-                closed_null, read_error_create
-            )
-
-            builder.position_at_end(read_error_create)
-            error_slot = builder.gep(
-                api,
-                [ir.Constant(
-                    self._pointer_integer, self._error_create_offset
-                )],
-            )
-            error_create = builder.load(
-                builder.bitcast(error_slot, pointer.as_pointer())
-            )
-            builder.cbranch(
-                builder.icmp_unsigned('==', error_create, zero_pointer),
-                closed_null, create_error
-            )
-
-            builder.position_at_end(create_error)
-            error_args = self._pointer_constant(
-                ctypes.addressof(self._error_args), pointer
-            )
-            error_function = builder.bitcast(
-                error_create, function_type.as_pointer()
-            )
-            error = builder.call(error_function, [error_args])
-            builder.atomic_rmw(
-                'sub', self._state_pointer, ir.Constant(i64, 2), 'seq_cst'
-            )
-            builder.ret(error)
-
-            builder.position_at_end(closed_null)
-            builder.atomic_rmw(
-                'sub', self._state_pointer, ir.Constant(i64, 2), 'seq_cst'
-            )
-            builder.ret(zero_pointer)
-
             native_module = self._binding.parse_assembly(str(module))
             native_module.verify()
             self._engine.add_module(native_module)
             self._engine.finalize_object()
             address = self._function_address(name)
-            self.callbacks.append(callback)
+            self.callbacks.append((callback, native))
             return address
+
+    def _error_return(self, function: Any, frame: Any, error_args: ctypes.Structure) -> Any:
+        """Add blocks that leave the gate with ``error_args`` as an XLA error.
+
+        This path must be entirely native: even constructing arguments for a
+        ctypes callback would first enter PyGILState_Ensure(). Use XLA's own C
+        error API so a later atexit caller cannot receive a successful result
+        whose output buffers were not filled.
+        """
+        ir = self._ir
+        pointer = self._byte_pointer
+        i64 = ir.IntType(64)
+        zero_pointer = ir.Constant(pointer, None)
+        error = function.append_basic_block('error')
+        read_api = function.append_basic_block('read_api')
+        read_error_create = function.append_basic_block('read_error_fn')
+        create_error = function.append_basic_block('create_error')
+        null = function.append_basic_block('error_null')
+
+        builder = ir.IRBuilder(error)
+        builder.cbranch(
+            builder.icmp_unsigned('==', frame, zero_pointer), null, read_api
+        )
+
+        builder.position_at_end(read_api)
+        api_slot = builder.gep(
+            frame, [ir.Constant(self._pointer_integer, self._frame_api_offset)]
+        )
+        api = builder.load(builder.bitcast(api_slot, pointer.as_pointer()))
+        builder.cbranch(
+            builder.icmp_unsigned('==', api, zero_pointer),
+            null, read_error_create
+        )
+
+        builder.position_at_end(read_error_create)
+        error_slot = builder.gep(
+            api, [ir.Constant(self._pointer_integer, self._error_create_offset)]
+        )
+        error_create = builder.load(
+            builder.bitcast(error_slot, pointer.as_pointer())
+        )
+        builder.cbranch(
+            builder.icmp_unsigned('==', error_create, zero_pointer),
+            null, create_error
+        )
+
+        builder.position_at_end(create_error)
+        error_function = builder.bitcast(
+            error_create, ir.FunctionType(pointer, [pointer]).as_pointer()
+        )
+        result = builder.call(
+            error_function,
+            [self._pointer_constant(ctypes.addressof(error_args), pointer)],
+        )
+        builder.atomic_rmw(
+            'sub', self._state_pointer, ir.Constant(i64, 2), 'seq_cst'
+        )
+        builder.ret(result)
+
+        builder.position_at_end(null)
+        builder.atomic_rmw(
+            'sub', self._state_pointer, ir.Constant(i64, 2), 'seq_cst'
+        )
+        builder.ret(zero_pointer)
+        return error
 
     def in_flight(self) -> int:
         """Return the number of admitted calls that have not returned."""
