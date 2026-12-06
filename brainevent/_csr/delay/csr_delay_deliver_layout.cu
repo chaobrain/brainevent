@@ -41,11 +41,11 @@
  *     wt in {f32, f64, f16, bf16}
  *     ev in {bool (int8 events), float (float32 events),
  *            wv (weighted: events of the weight dtype)}
- *   Homogeneous / heterogeneous weights and int32 / int64 indptr (and
- *   delay_ptr, same dtype) are dispatched at runtime.
+ *   Homogeneous / heterogeneous weights, uint8 / uint16 / int32 indices and
+ *   int32 / int64 indptr (and delay_ptr, same dtype) are dispatched at runtime.
  *
  * Operands: ring (L, n_post), events (n_pre,), weights (1,) or (nse,),
- *   indices (nse,) int32, indptr (n_pre + 1,), delay_ptr (n_pre, L),
+ *   indices (nse,) uint8, uint16 or int32, indptr (n_pre + 1,), delay_ptr (n_pre, L),
  *   t (1,) int32 in [0, L); outputs: ring (aliased to operand 0),
  *   scratch (n_pre + 1,) int32.
  */
@@ -85,6 +85,19 @@ __device__ __forceinline__ double layout_ev_value(double x) { return x; }
 __device__ __forceinline__ float layout_ev_value(__half x) { return __half2float(x); }
 __device__ __forceinline__ float layout_ev_value(__nv_bfloat16 x) { return __bfloat162float(x); }
 
+// Column-index dtypes: CSRDelayLayout.build stores the narrowest that holds [0, n_post).
+#define LAYOUT_DISPATCH_INDICES(DTYPE, IDX_T, ...)                                          \
+    [&] {                                                                                   \
+        switch (DTYPE) {                                                                    \
+            case BE::DType::UInt8: { using IDX_T = uint8_t; __VA_ARGS__ break; }            \
+            case BE::DType::UInt16: { using IDX_T = uint16_t; __VA_ARGS__ break; }          \
+            case BE::DType::Int32: { using IDX_T = int32_t; __VA_ARGS__ break; }            \
+            default:                                                                        \
+                BE_CHECK(false) << "[be] csr_delay_deliver_layout requires uint8, uint16 or int32 " \
+                                << "indices, got " << BE::dtype_name(DTYPE);                \
+        }                                                                                   \
+    }()
+
 // Lanes per (delay, row) item, as log2: 16 to 256 (one block).
 #define LAYOUT_MIN_GROUP_LOG2 4
 #define LAYOUT_MAX_GROUP_LOG2 8
@@ -105,10 +118,10 @@ __global__ void __launch_bounds__(256) _layout_compact_kern(
 
 // FIXED_LOG2 > 0 compiles the lane count in (the common 16-lane case); 0 reads it
 // from group_log2 at run time.
-template <int FIXED_LOG2, typename IndptrT, bool HOMO, bool WEIGHTED, typename EVT, typename WT>
+template <int FIXED_LOG2, typename IndptrT, typename IdxT, bool HOMO, bool WEIGHTED, typename EVT, typename WT>
 __global__ void __launch_bounds__(256) _layout_deliver_kern(
     WT* __restrict__ ring, const EVT* __restrict__ events, const WT* __restrict__ weights,
-    const int32_t* __restrict__ indices, const IndptrT* __restrict__ indptr,
+    const IdxT* __restrict__ indices, const IndptrT* __restrict__ indptr,
     const IndptrT* __restrict__ delay_ptr, const int32_t* __restrict__ scratch,
     const int32_t* __restrict__ t_ptr, int n_pre, int L, int n_post, int runtime_log2
 ) {
@@ -137,7 +150,7 @@ __global__ void __launch_bounds__(256) _layout_deliver_kern(
         WT* dst = ring + static_cast<int64_t>(slot) * n_post;
         for (IndptrT p = start + sub; p < end; p += group) {
             const ACC v = HOMO ? w_homo * factor : LayoutW<WT>::read(weights[p]) * factor;
-            LayoutW<WT>::add(&dst[__ldg(&indices[p])], v);
+            LayoutW<WT>::add(&dst[static_cast<int32_t>(__ldg(&indices[p]))], v);
         }
     }
 }
@@ -153,9 +166,9 @@ static int layout_grid_size() {
     return grid;
 }
 
-template <typename IndptrT, bool HOMO, bool WEIGHTED, typename EVT, typename WT>
+template <typename IndptrT, typename IdxT, bool HOMO, bool WEIGHTED, typename EVT, typename WT>
 static void layout_launch(
-    WT* ring, const EVT* events, const WT* weights, const int32_t* indices,
+    WT* ring, const EVT* events, const WT* weights, const IdxT* indices,
     const IndptrT* indptr, const IndptrT* delay_ptr, int32_t* scratch, const int32_t* t_ptr,
     int n_pre, int L, int n_post, int64_t nse, cudaStream_t s
 ) {
@@ -169,11 +182,11 @@ static void layout_launch(
     cudaMemsetAsync(scratch + n_pre, 0, sizeof(int32_t), s);
     _layout_compact_kern<EVT><<<(n_pre + 255) / 256, 256, 0, s>>>(events, scratch, n_pre);
     if (group_log2 == LAYOUT_MIN_GROUP_LOG2) {
-        _layout_deliver_kern<LAYOUT_MIN_GROUP_LOG2, IndptrT, HOMO, WEIGHTED, EVT, WT>
+        _layout_deliver_kern<LAYOUT_MIN_GROUP_LOG2, IndptrT, IdxT, HOMO, WEIGHTED, EVT, WT>
             <<<layout_grid_size(), 256, 0, s>>>(
             ring, events, weights, indices, indptr, delay_ptr, scratch, t_ptr, n_pre, L, n_post, group_log2);
     } else {
-        _layout_deliver_kern<0, IndptrT, HOMO, WEIGHTED, EVT, WT><<<layout_grid_size(), 256, 0, s>>>(
+        _layout_deliver_kern<0, IndptrT, IdxT, HOMO, WEIGHTED, EVT, WT><<<layout_grid_size(), 256, 0, s>>>(
             ring, events, weights, indices, indptr, delay_ptr, scratch, t_ptr, n_pre, L, n_post, group_log2);
     }
 }
@@ -195,7 +208,6 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     BE::Tensor scratch,                                                                      \
     int64_t stream                                                                           \
 ) {                                                                                          \
-    BE_CHECK_CSR_INDICES_INT32(indices);                                                     \
     BE_CHECK(delay_ptr.dtype() == indptr.dtype())                                            \
         << "[be] csr_delay_deliver_layout requires delay_ptr with the indptr dtype, got "    \
         << BE::dtype_name(delay_ptr.dtype());                                                \
@@ -219,19 +231,21 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     WEIGHT_C_T* d_ring = static_cast<WEIGHT_C_T*>(out_ring.data_ptr());                      \
     const EVENT_C_T* d_ev = static_cast<const EVENT_C_T*>(events.data_ptr());                \
     const WEIGHT_C_T* d_w = static_cast<const WEIGHT_C_T*>(weights.data_ptr());              \
-    const int32_t* d_idx = static_cast<const int32_t*>(indices.data_ptr());                  \
     int32_t* d_scratch = static_cast<int32_t*>(scratch.data_ptr());                          \
     const int32_t* d_t = static_cast<const int32_t*>(t.data_ptr());                          \
+    LAYOUT_DISPATCH_INDICES(indices.dtype(), IdxT, {                                        \
+    const IdxT* d_idx = static_cast<const IdxT*>(indices.data_ptr());                       \
     BE_DISPATCH_CSR_INDPTR(indptr.dtype(), IndptrT, {                                        \
         const IndptrT* d_ipt = static_cast<const IndptrT*>(indptr.data_ptr());               \
         const IndptrT* d_dptr = static_cast<const IndptrT*>(delay_ptr.data_ptr());           \
         if (homo) {                                                                          \
-            layout_launch<IndptrT, true, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(                   \
+            layout_launch<IndptrT, IdxT, true, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(             \
                 d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_scratch, d_t, n_pre, L, n_post, nse, s); \
         } else {                                                                             \
-            layout_launch<IndptrT, false, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(                  \
+            layout_launch<IndptrT, IdxT, false, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(            \
                 d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_scratch, d_t, n_pre, L, n_post, nse, s); \
         }                                                                                    \
+    });                                                                                      \
     });                                                                                      \
 }
 
