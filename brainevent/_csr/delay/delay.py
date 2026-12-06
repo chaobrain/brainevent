@@ -30,7 +30,7 @@ import jax.numpy as jnp
 import numpy as np
 from jax.interpreters import ad
 
-from brainevent._misc import _check_csr_cuda_structure_dtypes, _check_csr_structure_dtypes
+from brainevent._misc import _CSR_SIGNED_INDEX_DTYPES
 from brainevent._op import XLACustomKernel, general_batching_rule, load_cuda_file, numba_kernel
 from brainevent._op.benchmark import BenchmarkConfig
 from brainevent._op.util import (
@@ -43,6 +43,9 @@ __all__ = [
 ]
 
 _NUMBA_DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.float64))
+#: Column-index dtypes of every backend: ``CSRDelayLayout.build`` stores the narrowest that
+#: holds ``[0, n_post)``.
+_INDEX_DTYPES = (jnp.dtype(jnp.uint8), jnp.dtype(jnp.uint16), jnp.dtype(jnp.int32))
 
 
 # ---------------------------------------------------------------------------
@@ -51,6 +54,8 @@ _NUMBA_DTYPES = (jnp.dtype(jnp.float32), jnp.dtype(jnp.float64))
 
 def _slots(t, delays, n_slots):
     """Floor-modulo arrival slot of every edge, without integer overflow."""
+    if jnp.dtype(delays.dtype).itemsize < 4:  # uint8/uint16 delays: n_slots may not fit their dtype
+        delays = delays.astype(jnp.int32)
     return (jnp.remainder(t, n_slots) + jnp.remainder(delays, n_slots)) % n_slots
 
 
@@ -162,7 +167,6 @@ def _numba_kernel_generator(shape, weighted: bool, weight_info, **kwargs):
 
 
 def _cuda_kernel(shape, weighted: bool, weight_info, events_info, **kwargs):
-    _check_csr_cuda_structure_dtypes(kwargs['indices_info'], kwargs['indptr_info'])
     load_cuda_file(Path(__file__).parent.joinpath('csr_delay_deliver_layout.cu'), name='csr_delay_deliver_layout')
     w_dtype = weight_info.dtype
     abi = cuda_event_abi(events_info.dtype, weighted=weighted, value_dtype=w_dtype)
@@ -318,11 +322,13 @@ def csr_delay_deliver_layout_p_call(
         Weights in layout order: scalar, shape ``(1,)`` or ``(nse,)``; same
         dtype as ``ring``.
     indices : jax.Array
-        Column indices in layout order, shape ``(nse,)``, ``int32``.
+        Column indices in layout order, shape ``(nse,)``, ``uint8``, ``uint16``
+        or ``int32``.
     indptr : jax.Array
         Row pointers, shape ``(n_pre + 1,)``, ``int32`` or ``int64``.
     delays : jax.Array or int
-        Integer delays in layout order, shape ``(nse,)`` or scalar.
+        Integer delays in layout order, shape ``(nse,)`` or scalar, any
+        integer dtype.
     delay_ptr : jax.Array
         Shape ``(n_pre, L)``, same dtype as ``indptr``.
     t : jax.Array or int
@@ -375,7 +381,10 @@ def csr_delay_deliver_layout_p_call(
     indptr = jnp.asarray(indptr)
     if indptr.ndim != 1 or indices.ndim != 1:
         raise ValueError(f'indices and indptr must be 1-D; got {indices.shape} and {indptr.shape}.')
-    _check_csr_structure_dtypes(indices, indptr)
+    if indices.dtype not in _INDEX_DTYPES:
+        raise TypeError(f'indices dtype must be uint8, uint16 or int32; got {indices.dtype}.')
+    if indptr.dtype not in _CSR_SIGNED_INDEX_DTYPES:
+        raise TypeError(f'indptr dtype must be int32 or int64; got {indptr.dtype}.')
     if indptr.shape[0] != n_pre + 1:
         raise ValueError(f'indptr shape {indptr.shape} does not match shape {shape}.')
     nse = indices.shape[0]

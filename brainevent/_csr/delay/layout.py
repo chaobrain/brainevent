@@ -140,11 +140,13 @@ class CSRDelayLayout:
     data : jax.Array or brainunit.Quantity
         Weights in layout order, shape ``(1,)`` (homogeneous) or ``(nse,)``.
     indices : jax.Array
-        Column indices in layout order, shape ``(nse,)``, ``int32``.
+        Column indices in layout order, shape ``(nse,)``, ``uint8``, ``uint16``
+        or ``int32``.
     indptr : jax.Array
         Row pointers, shape ``(n_pre + 1,)``, ``int32`` or ``int64``.
     delays : jax.Array
-        Delays in layout order, shape ``(nse,)``, ``int32``, in ``[0, L)``.
+        Delays in layout order, shape ``(nse,)``, any integer dtype, in
+        ``[0, L)``.
     delay_ptr : jax.Array
         Shape ``(n_pre, L)``, same dtype as ``indptr``: first position of
         delay ``d`` in row ``i``.
@@ -177,7 +179,9 @@ class CSRDelayLayout:
     must satisfy its postconditions: rows sorted by delay, delays in
     ``[0, L)``, ``delay_ptr`` consistent with ``indptr`` and ``delays``, and
     column indices in ``[0, n_post)``. The ``cuda_raw`` backend reads
-    ``delay_ptr`` and ``indices`` without bounds checks.
+    ``delay_ptr`` and ``indices`` without bounds checks. Every backend reads
+    ``uint8`` or ``uint16`` indices and delays by value: one or two bytes per
+    edge each, with the delivery of ``int32`` arrays.
 
     Examples
     --------

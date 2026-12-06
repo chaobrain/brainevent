@@ -31,6 +31,9 @@ one explicit scheduler configuration (`CSRConfig`) in place of
 - `BRAINEVENT_FFI_EXIT_TIMEOUT` (seconds, default 30) bounds how long
   interpreter exit waits for in-flight Numba FFI callbacks, then warns
   instead of hanging.
+- `csr_delay_deliver_layout` accepts `uint8` and `uint16` column indices
+  and delays of any integer dtype on every backend (`cuda_raw`, `numba`,
+  `jax_raw`), with the result of `int32` arrays (#271).
 
 ### Changed
 

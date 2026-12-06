@@ -220,6 +220,11 @@ class TestForward:
             csr_delay_deliver_layout_p_call(*args[:6], lay.delay_ptr.astype(jnp.int16), 0, **kw)
         with pytest.raises(TypeError, match='data dtype'):
             csr_delay_deliver_layout_p_call(args[0], ev, lay.data.astype(jnp.float16), *args[3:], **kw)
+        with pytest.raises(TypeError, match='indices dtype'):
+            csr_delay_deliver_layout_p_call(*args[:3], lay.indices.astype(jnp.int16), *args[4:], **kw)
+        with pytest.raises(TypeError, match='indptr dtype'):
+            csr_delay_deliver_layout_p_call(*args[:4], lay.indptr.astype(jnp.int16), args[5],
+                                            lay.delay_ptr.astype(jnp.int16), 0, **kw)
         with pytest.raises(TypeError, match='delays'):
             csr_delay_deliver_layout_p_call(*args[:5], lay.delays.astype(jnp.float32), *args[6:], **kw)
         with pytest.raises(ValueError, match='delays'):
@@ -234,6 +239,49 @@ class TestForward:
             csr_delay_deliver_layout_p_call(*args[:3], lay.indices[None], *args[4:], **kw)
         with pytest.raises(ValueError, match='ring must have shape'):
             csr_delay_deliver_layout_p_call(*args, shape=(N_PRE, N_POST + 1), backend='jax_raw')
+
+    @pytest.mark.parametrize('backend', BACKENDS)
+    @pytest.mark.parametrize('n_post,n_slots', [
+        (200, 200), (200, 300), (200, 70_000), (300, 200), (300, 300), (300, 70_000), (70_000, 200), (70_000, 300),
+    ])
+    def test_narrow_dtypes_deliver_as_int32(self, backend, n_post, n_slots):
+        """Every (indices, delays) dtype pair of uint8 (up to 256 values), uint16 (up to 65536)
+        and int32 delivers, and differentiates, bit for bit as int32 arrays."""
+        def narrowest(n):
+            return np.uint8 if n <= 256 else np.uint16 if n <= 65536 else np.int32
+
+        rng = np.random.default_rng(n_post + n_slots)
+        n_pre = 6
+        ipt = np.concatenate([[0], np.cumsum(rng.integers(1, 12, n_pre))]).astype(np.int32)
+        nse = int(ipt[-1])
+        idx = rng.integers(0, n_post, nse).astype(np.int32)
+        dl = rng.integers(0, n_slots, nse).astype(np.int32)
+        idx[:2], dl[:2] = [n_post - 1, 0], [n_slots - 1, 0]  # the largest values are stored
+        # integer values: every sum is exact, in any order of the CUDA kernel's atomic adds
+        w = jnp.asarray(rng.integers(-8, 9, nse), jnp.float32)
+        built = CSRDelayLayout.build(w, idx, ipt, dl, n_slots=n_slots, shape=(n_pre, n_post))
+
+        def layout(idx_dtype, delay_dtype):
+            return CSRDelayLayout(built.data, built.indices.astype(idx_dtype), built.indptr,
+                                  built.delays.astype(delay_dtype), built.delay_ptr, built.perm, shape=built.shape)
+
+        lay, wide = layout(narrowest(n_post), narrowest(n_slots)), layout(jnp.int32, jnp.int32)
+        assert (lay.indices.dtype, lay.delays.dtype) != (jnp.int32, jnp.int32)
+        ring = jnp.asarray(rng.integers(-4, 5, (n_slots, n_post)), jnp.float32)
+        ev = jnp.asarray([2., 0., 1., -1., 0., 3.], jnp.float32)
+        for t in (0, n_slots - 1):
+            for weighted in (False, True):
+                def run(layout, x, data):
+                    return csr_delay_deliver_layout(ring, x, layout.with_data(data), t, weighted=weighted,
+                                                    backend=backend)
+
+                got, got_vjp = jax.vjp(lambda x, d: run(lay, x, d), ev, w)
+                want, want_vjp = jax.vjp(lambda x, d: run(wide, x, d), ev, w)
+                np.testing.assert_array_equal(np.asarray(got), np.asarray(want))
+                np.testing.assert_array_equal(np.asarray(got), reference(ring, ev, w, idx, ipt, dl, t,
+                                                                         weighted=weighted))
+                for a, b in zip(got_vjp(ring), want_vjp(ring)):
+                    np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
 
     def test_registered_call_and_scalar_operands(self):
         _, _, _, _, lay = build()
