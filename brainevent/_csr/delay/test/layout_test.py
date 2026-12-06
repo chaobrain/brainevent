@@ -58,7 +58,8 @@ class TestBuild:
             data, idx, ipt, dl, lay = build(indptr_dtype=indptr_dtype)
             _check_layout(lay, data, idx, ipt, dl, L)
             assert lay.delay_ptr.dtype == lay.indptr.dtype == np.dtype(indptr_dtype)
-            assert lay.indices.dtype == lay.delays.dtype == lay.perm.dtype == np.int32
+            # N_POST columns and L slots both fit uint8
+            assert lay.indices.dtype == lay.delays.dtype == np.uint8 and lay.perm.dtype == np.int32
             assert lay.delay_ptr.shape == (N_PRE, L) and lay.n_slots == L and lay.nse == idx.size
 
     def test_columns_order_equal_delays(self):
@@ -246,10 +247,15 @@ class TestBuild:
 # The chunked build against a one-lexsort reference
 # ---------------------------------------------------------------------------
 
+def _narrowest(n):
+    """uint8 for up to 256 values, uint16 for up to 65536, int32 beyond."""
+    return np.uint8 if n <= 256 else np.uint16 if n <= 65536 else np.int32
+
+
 def _reference_build(data, indices, indptr, delays, *, n_slots, shape, int32_perm=2 ** 31):
     """``CSRDelayLayout.build`` as one lexsort over all edges; the six layout arrays in
     :meth:`CSRDelayLayout.tree_flatten` order."""
-    n_pre = int(shape[0])
+    n_pre, n_post = int(shape[0]), int(shape[1])
     indices_np = np.asarray(indices)
     indptr_np = np.asarray(indptr)
     nse = indices_np.shape[0]
@@ -271,9 +277,9 @@ def _reference_build(data, indices, indptr, delays, *, n_slots, shape, int32_per
         data_arr = data_arr[perm_j]
     return (
         data_arr,
-        jnp.asarray(indices_np[perm].astype(np.int32)),
+        jnp.asarray(indices_np[perm].astype(_narrowest(n_post))),
         jnp.asarray(indptr_np.astype(ptr_dtype)),
-        jnp.asarray(delays_np[perm].astype(np.int32)),
+        jnp.asarray(delays_np[perm].astype(_narrowest(n_slots))),
         jnp.asarray(delay_ptr.reshape(n_pre, n_slots).astype(ptr_dtype)),
         perm_j,
     )
@@ -412,6 +418,20 @@ class TestBuildMatchesReference:
             assert lay.perm.dtype == lay.indptr.dtype == lay.delay_ptr.dtype == np.int64
             _assert_same_layout(lay, _reference_build(jnp.asarray(w), idx, ipt, dl, int32_perm=10, **kw))
 
+    @pytest.mark.parametrize('n_post,n_slots,idx_dtype,delay_dtype', [
+        (256, 255, np.uint8, np.uint8), (257, 256, np.uint16, np.uint8),
+        (65536, 257, np.uint16, np.uint16), (65537, 65536, np.int32, np.uint16), (3, 65537, np.uint8, np.int32),
+    ])
+    def test_narrowest_dtypes_at_their_limits(self, n_post, n_slots, idx_dtype, delay_dtype):
+        # the largest column and delay are stored; one more of either takes the next dtype
+        idx = np.array([n_post - 1, 0, n_post - 1], np.int32)
+        dl = np.array([n_slots - 1, 0, 1], np.int32)
+        lay = CSRDelayLayout.build(jnp.arange(3.), idx, np.array([0, 2, 3], np.int32), dl, n_slots=n_slots,
+                                   shape=(2, n_post))
+        assert lay.indices.dtype == idx_dtype and lay.delays.dtype == delay_dtype
+        np.testing.assert_array_equal(np.asarray(lay.indices), [0, n_post - 1, n_post - 1])
+        np.testing.assert_array_equal(np.asarray(lay.delays), [0, n_slots - 1, 1])
+
     def test_chunks_cover_the_rows(self, monkeypatch):
         monkeypatch.setattr(layout_mod, '_BUILD_CHUNK_EDGES', 10)
         indptr = np.array([0, 0, 4, 30, 30, 31, 35, 50, 50], np.int64)  # a 26-edge row, empty rows
@@ -450,7 +470,7 @@ def test_build_of_host_arrays_compiles_nothing():
         jax.monitoring.unregister_event_duration_listener(on)
     assert seen == [], seen
     for n, lay in zip((13, 17, 23), layouts):
-        assert lay.nse == n and lay.indices.dtype == np.int32 and lay.delays.dtype == np.int32
+        assert lay.nse == n and lay.indices.dtype == np.uint8 and lay.delays.dtype == np.uint8
         assert lay.indptr.dtype == np.int32 and lay.delay_ptr.shape == (2, 3)
 
 

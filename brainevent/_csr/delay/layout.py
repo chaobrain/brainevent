@@ -53,6 +53,14 @@ _INT32_PERM = 1 << 31
 _MAX_SLOTS = (1 << 31) - 1
 
 
+def _value_dtype(n: int) -> np.dtype:
+    """The narrowest of ``uint8``, ``uint16`` and ``int32`` that holds every value in ``[0, n)``.
+
+    ``indices`` take it for ``n_post`` columns and ``delays`` for ``n_slots`` slots.
+    """
+    return np.dtype(np.uint8 if n <= 1 << 8 else np.uint16 if n <= 1 << 16 else np.int32)
+
+
 def _row_chunks(indptr: np.ndarray, n_slots: int) -> Iterator[Tuple[int, int]]:
     """Yield ``(r0, r1)``: chunks of whole rows for :meth:`CSRDelayLayout.build`.
 
@@ -181,7 +189,9 @@ class CSRDelayLayout:
     column indices in ``[0, n_post)``. The ``cuda_raw`` backend reads
     ``delay_ptr`` and ``indices`` without bounds checks. Every backend reads
     ``uint8`` or ``uint16`` indices and delays by value: one or two bytes per
-    edge each, with the delivery of ``int32`` arrays.
+    edge each, with the delivery of ``int32`` arrays. :meth:`build` stores
+    ``indices`` and ``delays`` in the narrowest of ``uint8``, ``uint16`` and
+    ``int32`` that holds ``[0, n_post)`` and ``[0, L)``, respectively.
 
     Examples
     --------
@@ -195,7 +205,7 @@ class CSRDelayLayout:
         ...     jnp.array([0, 2, 3], dtype=jnp.int32), jnp.array([2, 1, 1], dtype=jnp.int32),
         ...     n_slots=3, shape=(2, 3))
         >>> layout.indices
-        Array([2, 0, 1], dtype=int32)
+        Array([2, 0, 1], dtype=uint8)
         >>> layout.original_data()
         Array([1., 2., 3.], dtype=float32)
     """
@@ -268,7 +278,9 @@ class CSRDelayLayout:
         Returns
         -------
         CSRDelayLayout
-            The reordered connectivity.
+            The reordered connectivity. ``indices`` and ``delays`` are the
+            narrowest of ``uint8``, ``uint16`` and ``int32`` that holds
+            ``[0, n_post)`` and ``[0, n_slots)``.
 
         Raises
         ------
@@ -364,8 +376,8 @@ class CSRDelayLayout:
         # are not already ascending (an LSD radix pass). The outputs are written in their
         # final dtypes; no array of nse int64 values is made.
         perm = np.empty(nse, perm_dtype)
-        indices_out = np.empty(nse, np.int32)
-        delays_out = np.empty(nse, np.int32)
+        indices_out = np.empty(nse, _value_dtype(n_post))
+        delays_out = np.empty(nse, _value_dtype(n_slots))
         delay_ptr = np.empty(n_pre * n_slots, ptr_dtype)
         for r0, r1 in _row_chunks(offsets, n_slots):
             start, stop = int(offsets[r0]), int(offsets[r1])
