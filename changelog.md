@@ -34,6 +34,12 @@ one explicit scheduler configuration (`CSRConfig`) in place of
 - `csr_delay_deliver_layout` accepts `uint8` and `uint16` column indices
   and delays of any integer dtype on every backend (`cuda_raw`, `numba`,
   `jax_raw`), with the result of `int32` arrays (#271).
+- `CSRDelayLayout` takes an optional per-row column offset
+  (`col_offset=`, `int32`, shape `(n_pre,)`): an edge of row `i` targets
+  column `col_offset[i] + indices[e]`. A block-diagonal layout can then keep
+  each block's column indices `uint8` or `uint16` while `n_post` spans all
+  blocks. The offset is a pytree leaf, kept by `with_data`, and read by every
+  backend and by the JVP and transpose rules; `build` does not set it (#274).
 
 ### Changed
 

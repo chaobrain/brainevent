@@ -26,7 +26,10 @@
  * delay_ptr[i * L + d + 1], or indptr[i + 1] for d = L - 1). A step
  *
  *   for every active row i, for every d, for every edge e of segment (i, d):
- *     ring[(t + d) mod L, indices[e]] += w_e * f(x[i])
+ *     ring[(t + d) mod L, off[i] + indices[e]] += w_e * f(x[i])
+ *
+ * with off = col_offset (a block-diagonal layout keeps narrow block-relative
+ * indices, #274), or 0 when col_offset is empty.
  *
  * runs in two kernels:
  *   1. compact the active rows (x != 0, NaN active) into scratch[0:count],
@@ -46,7 +49,7 @@
  *
  * Operands: ring (L, n_post), events (n_pre,), weights (1,) or (nse,),
  *   indices (nse,) uint8, uint16 or int32, indptr (n_pre + 1,), delay_ptr (n_pre, L),
- *   t (1,) int32 in [0, L); outputs: ring (aliased to operand 0),
+ *   t (1,) int32 in [0, L), col_offset (n_pre,) or (0,) int32; outputs: ring (aliased to operand 0),
  *   scratch (n_pre + 1,) int32.
  */
 
@@ -122,8 +125,9 @@ template <int FIXED_LOG2, typename IndptrT, typename IdxT, bool HOMO, bool WEIGH
 __global__ void __launch_bounds__(256) _layout_deliver_kern(
     WT* __restrict__ ring, const EVT* __restrict__ events, const WT* __restrict__ weights,
     const IdxT* __restrict__ indices, const IndptrT* __restrict__ indptr,
-    const IndptrT* __restrict__ delay_ptr, const int32_t* __restrict__ scratch,
-    const int32_t* __restrict__ t_ptr, int n_pre, int L, int n_post, int runtime_log2
+    const IndptrT* __restrict__ delay_ptr, const int32_t* __restrict__ col_offset,
+    const int32_t* __restrict__ scratch, const int32_t* __restrict__ t_ptr, int n_pre, int L, int n_post,
+    int runtime_log2
 ) {
     using ACC = typename LayoutW<WT>::acc;
     const int group_log2 = FIXED_LOG2 > 0 ? FIXED_LOG2 : runtime_log2;
@@ -148,6 +152,7 @@ __global__ void __launch_bounds__(256) _layout_deliver_kern(
         // t_mod + d < 2 L may exceed INT_MAX; compare against L - t_mod instead.
         const int slot = (d >= L - t_mod) ? d - (L - t_mod) : t_mod + d;
         WT* dst = ring + static_cast<int64_t>(slot) * n_post;
+        if (col_offset != nullptr) dst += __ldg(&col_offset[row]);
         for (IndptrT p = start + sub; p < end; p += group) {
             const ACC v = HOMO ? w_homo * factor : LayoutW<WT>::read(weights[p]) * factor;
             LayoutW<WT>::add(&dst[static_cast<int32_t>(__ldg(&indices[p]))], v);
@@ -169,8 +174,8 @@ static int layout_grid_size() {
 template <typename IndptrT, typename IdxT, bool HOMO, bool WEIGHTED, typename EVT, typename WT>
 static void layout_launch(
     WT* ring, const EVT* events, const WT* weights, const IdxT* indices,
-    const IndptrT* indptr, const IndptrT* delay_ptr, int32_t* scratch, const int32_t* t_ptr,
-    int n_pre, int L, int n_post, int64_t nse, cudaStream_t s
+    const IndptrT* indptr, const IndptrT* delay_ptr, const int32_t* col_offset, int32_t* scratch,
+    const int32_t* t_ptr, int n_pre, int L, int n_post, int64_t nse, cudaStream_t s
 ) {
     // Lanes per (delay, row) item: the power of two in [16, 256] at or above the mean
     // segment length nse / (n_pre * L), so that long segments (short rings, dense or hub
@@ -184,10 +189,12 @@ static void layout_launch(
     if (group_log2 == LAYOUT_MIN_GROUP_LOG2) {
         _layout_deliver_kern<LAYOUT_MIN_GROUP_LOG2, IndptrT, IdxT, HOMO, WEIGHTED, EVT, WT>
             <<<layout_grid_size(), 256, 0, s>>>(
-            ring, events, weights, indices, indptr, delay_ptr, scratch, t_ptr, n_pre, L, n_post, group_log2);
+            ring, events, weights, indices, indptr, delay_ptr, col_offset, scratch, t_ptr, n_pre, L, n_post,
+            group_log2);
     } else {
         _layout_deliver_kern<0, IndptrT, IdxT, HOMO, WEIGHTED, EVT, WT><<<layout_grid_size(), 256, 0, s>>>(
-            ring, events, weights, indices, indptr, delay_ptr, scratch, t_ptr, n_pre, L, n_post, group_log2);
+            ring, events, weights, indices, indptr, delay_ptr, col_offset, scratch, t_ptr, n_pre, L, n_post,
+            group_log2);
     }
 }
 
@@ -204,6 +211,7 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     const BE::Tensor indptr,                                                                 \
     const BE::Tensor delay_ptr,                                                              \
     const BE::Tensor t,                                                                      \
+    const BE::Tensor col_offset,                                                             \
     BE::Tensor out_ring,                                                                     \
     BE::Tensor scratch,                                                                      \
     int64_t stream                                                                           \
@@ -214,6 +222,9 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     BE_CHECK(t.dtype() == BE::DType::Int32)                                                  \
         << "[be] csr_delay_deliver_layout requires an int32 t, got "                         \
         << BE::dtype_name(t.dtype());                                                        \
+    BE_CHECK(col_offset.dtype() == BE::DType::Int32)                                         \
+        << "[be] csr_delay_deliver_layout requires an int32 col_offset, got "                \
+        << BE::dtype_name(col_offset.dtype());                                               \
     BE_CHECK(scratch.dtype() == BE::DType::Int32)                                            \
         << "[be] csr_delay_deliver_layout requires an int32 scratch buffer";                 \
     BE_CHECK(out_ring.ndim() == 2) << "[be] csr_delay_deliver_layout ring must be 2-D";      \
@@ -225,6 +236,8 @@ void csr_delay_deliver_layout##SUFFIX(                                          
         << "[be] csr_delay_deliver_layout scratch must have n_pre + 1 entries";              \
     BE_CHECK(delay_ptr.size(0) == static_cast<int64_t>(n_pre) * L)                           \
         << "[be] csr_delay_deliver_layout delay_ptr must have n_pre * L entries";            \
+    BE_CHECK(col_offset.size(0) == 0 || col_offset.size(0) == static_cast<int64_t>(n_pre))   \
+        << "[be] csr_delay_deliver_layout col_offset must have 0 or n_pre entries";          \
     int64_t nse = static_cast<int64_t>(indices.size(0));                                     \
     if (n_pre <= 0 || nse == 0 || L <= 0 || n_post <= 0) return;                             \
     bool homo = (weights.size(0) == 1);                                                      \
@@ -233,6 +246,8 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     const WEIGHT_C_T* d_w = static_cast<const WEIGHT_C_T*>(weights.data_ptr());              \
     int32_t* d_scratch = static_cast<int32_t*>(scratch.data_ptr());                          \
     const int32_t* d_t = static_cast<const int32_t*>(t.data_ptr());                          \
+    const int32_t* d_off = col_offset.size(0) == 0                                           \
+        ? nullptr : static_cast<const int32_t*>(col_offset.data_ptr());                      \
     LAYOUT_DISPATCH_INDICES(indices.dtype(), IdxT, {                                        \
     const IdxT* d_idx = static_cast<const IdxT*>(indices.data_ptr());                       \
     BE_DISPATCH_CSR_INDPTR(indptr.dtype(), IndptrT, {                                        \
@@ -240,36 +255,36 @@ void csr_delay_deliver_layout##SUFFIX(                                          
         const IndptrT* d_dptr = static_cast<const IndptrT*>(delay_ptr.data_ptr());           \
         if (homo) {                                                                          \
             layout_launch<IndptrT, IdxT, true, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(             \
-                d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_scratch, d_t, n_pre, L, n_post, nse, s); \
+                d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_off, d_scratch, d_t, n_pre, L, n_post, nse, s); \
         } else {                                                                             \
             layout_launch<IndptrT, IdxT, false, WEIGHTED, EVENT_C_T, WEIGHT_C_T>(            \
-                d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_scratch, d_t, n_pre, L, n_post, nse, s); \
+                d_ring, d_ev, d_w, d_idx, d_ipt, d_dptr, d_off, d_scratch, d_t, n_pre, L, n_post, nse, s); \
         }                                                                                    \
     });                                                                                      \
     });                                                                                      \
 }
 
-// @BE csr_delay_deliver_layout_f32_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_bool, float, int8_t, false)
-// @BE csr_delay_deliver_layout_f32_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_float, float, float, false)
-// @BE csr_delay_deliver_layout_f32_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_wv, float, float, true)
-// @BE csr_delay_deliver_layout_f64_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_bool, double, int8_t, false)
-// @BE csr_delay_deliver_layout_f64_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_float, double, float, false)
-// @BE csr_delay_deliver_layout_f64_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_wv, double, double, true)
-// @BE csr_delay_deliver_layout_f16_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_bool, __half, int8_t, false)
-// @BE csr_delay_deliver_layout_f16_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_float, __half, float, false)
-// @BE csr_delay_deliver_layout_f16_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_wv, __half, __half, true)
-// @BE csr_delay_deliver_layout_bf16_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_bool, __nv_bfloat16, int8_t, false)
-// @BE csr_delay_deliver_layout_bf16_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_float, __nv_bfloat16, float, false)
-// @BE csr_delay_deliver_layout_bf16_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_wv, __nv_bfloat16, __nv_bfloat16, true)
