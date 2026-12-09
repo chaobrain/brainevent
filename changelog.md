@@ -40,6 +40,8 @@ one explicit scheduler configuration (`CSRConfig`) in place of
   each block's column indices `uint8` or `uint16` while `n_post` spans all
   blocks. The offset is a pytree leaf, kept by `with_data`, and read by every
   backend and by the JVP and transpose rules; `build` does not set it (#274).
+  Without an offset the primitive takes no `col_offset` operand, so its
+  programs (jaxpr and custom calls) are the ones built before (#276).
 
 ### Changed
 

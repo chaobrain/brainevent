@@ -15,6 +15,8 @@
 
 """Tests for ``csr_delay_deliver_layout`` and its primitive: forward, units, autodiff, transforms."""
 
+import re
+
 import brainunit as u
 import jax
 import jax.numpy as jnp
@@ -410,6 +412,53 @@ def test_col_offset_is_a_leaf_kept_by_with_data_and_validated():
     with pytest.raises(ValueError, match='with respect to col_offset'):
         _transpose_rule([args[0]], ad.UndefinedPrimal(_aval(args[0])), *args[1:],
                         ad.UndefinedPrimal(_aval(lay.col_offset)), shape=lay.shape, weighted=False)
+
+
+def _deliver_eqns(jaxpr):
+    """Every ``csr_delay_deliver_layout`` equation of a jaxpr, its sub-jaxprs included."""
+    for eqn in jaxpr.eqns:
+        if eqn.primitive.name == 'csr_delay_deliver_layout':
+            yield eqn
+        for p in eqn.params.values():
+            for q in (p if isinstance(p, (tuple, list)) else (p,)):
+                if isinstance(q, jax.extend.core.ClosedJaxpr):
+                    yield from _deliver_eqns(q.jaxpr)
+                elif isinstance(q, jax.extend.core.Jaxpr):
+                    yield from _deliver_eqns(q)
+
+
+def _kernel_operands(lowered):
+    """The operand count of each custom call of a lowered program."""
+    calls = [line for line in lowered.as_text().splitlines() if 'stablehlo.custom_call' in line]
+    return [len(re.findall(r'%[\w#]+', c.split('(', 1)[1].split(')', 1)[0])) for c in calls]
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_without_col_offset_the_program_is_unchanged(backend):
+    """A layout without ``col_offset`` builds the program it built before the offset existed: the
+    eight-operand primitive with no ``col_offset_info`` parameter (forward, ``jax.jvp`` and
+    ``jax.grad``), and a kernel call without an offset operand. A layout with the offset binds nine."""
+    lay, wide, (w, *_) = _offset_block(np.uint8, 200)
+    ring = jnp.zeros((lay.n_slots, lay.shape[1]), jnp.float32)
+    ev = jnp.asarray(make_events(lay.shape[0], 'float32'))
+
+    def programs(layout):
+        def run(x, data):
+            return csr_delay_deliver_layout(ring, x, layout.with_data(data), 1, weighted=True, backend=backend)
+
+        fns = (run, jax.grad(lambda x, data: run(x, data).sum(), argnums=(0, 1)),
+               lambda x, data: jax.jvp(run, (x, data), (x, data)))
+        eqns = [e for f in fns for e in _deliver_eqns(jax.make_jaxpr(f)(ev, w).jaxpr)]
+        return eqns, _kernel_operands(jax.jit(run).lower(ev, w))
+
+    eqns, calls = programs(wide)
+    assert len(eqns) >= 4  # forward, jvp's primal and its two tangent terms, grad's forward
+    assert all(len(e.invars) == 8 and 'col_offset_info' not in e.params for e in eqns)
+    eqns_off, calls_off = programs(lay)
+    assert len(eqns_off) == len(eqns)
+    assert all(len(e.invars) == 9 and 'col_offset_info' in e.params for e in eqns_off)
+    if backend != 'jax_raw':  # one kernel call: ring, events, data, indices, indptr, delays or delay_ptr, t
+        assert calls == [7] and calls_off == [8]
 
 
 # ---------------------------------------------------------------------------

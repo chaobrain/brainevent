@@ -18,9 +18,11 @@
 One step adds ``w_e * f(x)[row(e)]`` into ``ring[(t + delays[e]) % L, c_e]``
 for every edge ``e`` of every active row, on the arrays of a
 :class:`~brainevent.CSRDelayLayout`; the column ``c_e`` is ``indices[e]``, plus
-``col_offset[row(e)]`` when the layout has a column offset. ``f(x)`` is the activity mask ``x != 0``
-(binary) or the event value (weighted). Everything here is unit-free; units are
-handled by :func:`brainevent.csr_delay_deliver_layout`.
+``col_offset[row(e)]`` when the layout has a column offset. ``f(x)`` is the
+activity mask ``x != 0`` (binary) or the event value (weighted). Without an
+offset the primitive takes no ``col_offset`` operand, so its programs are the
+ones it built before the offset existed. Everything here is unit-free; units
+are handled by :func:`brainevent.csr_delay_deliver_layout`.
 """
 
 from pathlib import Path
@@ -35,7 +37,7 @@ from brainevent._misc import _CSR_SIGNED_INDEX_DTYPES
 from brainevent._op import XLACustomKernel, general_batching_rule, load_cuda_file, numba_kernel
 from brainevent._op.benchmark import BenchmarkConfig
 from brainevent._op.util import (
-    CUDA_VALUE_DTYPES, cuda_event_abi, dtype_suffix, event_active, numba_event_mask, select_active,
+    CUDA_VALUE_DTYPES, _standard_jvp, cuda_event_abi, dtype_suffix, event_active, numba_event_mask, select_active,
 )
 
 __all__ = [
@@ -65,8 +67,8 @@ def _row_ids(indptr, n_pre, nse):
 
 
 def _columns(indices, col_offset, row_ids):
-    """Target column of every edge; an empty ``col_offset`` means no offset."""
-    if col_offset.shape[0] == 0:
+    """Target column of every edge; ``col_offset`` ``None`` means no offset."""
+    if col_offset is None:
         return indices
     return col_offset[row_ids] + indices.astype(jnp.int32)
 
@@ -80,7 +82,7 @@ def _jax_kernel(shape, weighted: bool, weight_info, **kwargs):
     nse = kwargs['indices_info'].shape[0]
     is_homo = weight_info.shape[0] == 1
 
-    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset):
+    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset=None):
         if nse == 0:
             return (ring,)
         row_ids = _row_ids(indptr, n_pre, nse)
@@ -98,7 +100,7 @@ def _numba_kernel_generator(shape, weighted: bool, weight_info, **kwargs):
     import numba  # pylint: disable=import-outside-toplevel
 
     nse = kwargs['indices_info'].shape[0]
-    has_offset = kwargs['col_offset_info'].shape[0] > 0
+    has_offset = 'col_offset_info' in kwargs
     is_homo = weight_info.shape[0] == 1
     ring_dtype = jnp.dtype(weight_info.dtype)
     # Numba has no float16/bfloat16: such rings accumulate in float32 and are
@@ -122,7 +124,7 @@ def _numba_kernel_generator(shape, weighted: bool, weight_info, **kwargs):
     #   out-of-range delay (only possible through the raw constructor) sets a
     #   flag and the row's offsets are recomputed with a floor modulo.
     @numba.njit
-    def deliver(ring, events, weights, indices, indptr, delays, col_offset, t, out):
+    def rows(ring, events, weights, indices, indptr, delays, col_offset, t, out):
         n_slots, n_post = out.shape
         flat = out.reshape(-1)
         t_mod = t[0]
@@ -161,9 +163,18 @@ def _numba_kernel_generator(shape, weighted: bool, weight_info, **kwargs):
                     for k in range(m):
                         flat[buf[k]] += w0 if is_homo else weights[start + k]
 
+    # Without an offset the kernel takes the operands it took before the offset existed;
+    # ``rows`` never reads its ``col_offset`` then (``has_offset`` is a compile-time constant).
+    if has_offset:
+        deliver = rows
+    else:
+        @numba.njit
+        def deliver(ring, events, weights, indices, indptr, delays, t, out):
+            rows(ring, events, weights, indices, indptr, delays, indptr, t, out)
+
     call = numba_kernel(deliver, outs=[acc_info], input_output_aliases={0: 0})
 
-    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset):
+    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset=None):
         if nse == 0:
             return (ring,)
         if numba_event_mask(events.dtype):
@@ -171,7 +182,8 @@ def _numba_kernel_generator(shape, weighted: bool, weight_info, **kwargs):
             # float16/bfloat16 values are exact in float32.
             events = events.astype(jnp.float32) if weighted else event_active(events)
         t = jnp.reshape(jnp.remainder(t, ring.shape[0]), (1,))
-        out = call(ring.astype(acc_dtype), events, data.astype(acc_dtype), indices, indptr, delays, col_offset, t)
+        offset = () if col_offset is None else (col_offset,)
+        out = call(ring.astype(acc_dtype), events, data.astype(acc_dtype), indices, indptr, delays, *offset, t)
         return (out[0].astype(ring_dtype),)
 
     return kernel
@@ -181,16 +193,18 @@ def _cuda_kernel(shape, weighted: bool, weight_info, events_info, **kwargs):
     load_cuda_file(Path(__file__).parent.joinpath('csr_delay_deliver_layout.cu'), name='csr_delay_deliver_layout')
     w_dtype = weight_info.dtype
     abi = cuda_event_abi(events_info.dtype, weighted=weighted, value_dtype=w_dtype)
-    kernel_name = f'csr_delay_deliver_layout.csr_delay_deliver_layout{dtype_suffix(w_dtype)}{abi.suffix}'
+    offset = '_offset' if 'col_offset_info' in kwargs else ''
+    kernel_name = f'csr_delay_deliver_layout.csr_delay_deliver_layout{offset}{dtype_suffix(w_dtype)}{abi.suffix}'
     ring_info = kwargs['outs'][0]
     scratch_info = jax.ShapeDtypeStruct((shape[0] + 1,), jnp.int32)
 
-    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset):
+    def kernel(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset=None):
         # ``prepare`` runs here, after ``bind``, so it cannot cut the event gradient.
         events = abi.prepare(events)
         t = jnp.reshape(jnp.remainder(t, ring.shape[0]), (1,)).astype(jnp.int32)
         ring_new, _ = jax.ffi.ffi_call(kernel_name, [ring_info, scratch_info], input_output_aliases={0: 0})(
-            ring, events, data, indices, indptr, delay_ptr.reshape(-1), t, col_offset,
+            ring, events, data, indices, indptr, delay_ptr.reshape(-1), t,
+            *(() if col_offset is None else (col_offset,)),
         )
         return (ring_new,)
 
@@ -205,8 +219,8 @@ def _jvp_ring(ring_dot, *args, **kwargs):
     return [ring_dot]
 
 
-def _jvp_events(events_dot, ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset, *, shape, backend,
-                **kwargs):
+def _jvp_events(events_dot, ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset=None, *, shape,
+                backend, **kwargs):
     # Weighted: exact. Binary: straight-through (the weighted op on the raw tangent).
     return csr_delay_deliver_layout_p_call(
         jnp.zeros_like(ring), events_dot, data, indices, indptr, delays, delay_ptr, t,
@@ -214,12 +228,21 @@ def _jvp_events(events_dot, ring, events, data, indices, indptr, delays, delay_p
     )
 
 
-def _jvp_data(data_dot, ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset, *, shape, weighted,
-              backend, **kwargs):
+def _jvp_data(data_dot, ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset=None, *, shape,
+              weighted, backend, **kwargs):
     return csr_delay_deliver_layout_p_call(
         jnp.zeros_like(ring), events, data_dot, indices, indptr, delays, delay_ptr, t,
         shape=shape, weighted=weighted, backend=backend, col_offset=col_offset,
     )
+
+
+#: One rule per operand; the ninth, ``col_offset``, is there only when the layout has an offset.
+_JVP_RULES = (_jvp_ring, _jvp_events, _jvp_data, None, None, None, None, None, None)
+
+
+def _jvp(primals, tangents, **params):
+    return _standard_jvp(_JVP_RULES[:len(primals)], csr_delay_deliver_layout_p.primitive, primals, tangents,
+                         **params)
 
 
 def _aval(x):
@@ -235,7 +258,7 @@ def _transpose_rule(ct, ring, events, data, *structure, shape, weighted, **kwarg
         if ad.is_undefined_primal(x):
             raise ValueError(f'csr_delay_deliver_layout is not differentiable with respect to {name}.')
     indices, indptr, delays, delay_ptr, t = structure[:5]
-    col_offset = structure[5] if len(structure) > 5 else indices[:0]
+    col_offset = structure[5] if len(structure) > 5 else None
     ct = ct[0]
     ct_ring = ct_events = ct_data = None
 
@@ -362,7 +385,8 @@ def csr_delay_deliver_layout_p_call(
     col_offset : jax.Array or None, optional
         Per-row column offset, shape ``(n_pre,)``, ``int32``: edge ``e`` of
         row ``i`` targets column ``col_offset[i] + indices[e]``. ``None``
-        (default) or shape ``(0,)`` means no offset.
+        (default) means no offset: the primitive then takes no
+        ``col_offset`` operand.
 
     Returns
     -------
@@ -449,15 +473,18 @@ def csr_delay_deliver_layout_p_call(
     if t.ndim != 0 or not jnp.issubdtype(t.dtype, jnp.integer):
         raise TypeError(f't must be an integer scalar; got shape {t.shape} and dtype {t.dtype}.')
 
-    # Always an operand (the rules need a fixed arity); shape (0,) means no offset.
-    col_offset = jnp.zeros((0,), jnp.int32) if col_offset is None else jnp.asarray(col_offset)
-    if col_offset.shape not in ((n_pre,), (0,)):
-        raise ValueError(f'col_offset must have shape ({n_pre},); got {col_offset.shape}.')
-    if col_offset.dtype != jnp.int32:
-        raise TypeError(f'col_offset dtype must be int32; got {col_offset.dtype}.')
+    # An operand only when given: without it the program is the one built before the offset existed.
+    offset, offset_info = (), {}
+    if col_offset is not None:
+        col_offset = jnp.asarray(col_offset)
+        if col_offset.shape != (n_pre,):
+            raise ValueError(f'col_offset must have shape ({n_pre},); got {col_offset.shape}.')
+        if col_offset.dtype != jnp.int32:
+            raise TypeError(f'col_offset dtype must be int32; got {col_offset.dtype}.')
+        offset, offset_info = (col_offset,), {'col_offset_info': jax.ShapeDtypeStruct((n_pre,), jnp.int32)}
 
     return csr_delay_deliver_layout_p(
-        ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset,
+        ring, events, data, indices, indptr, delays, delay_ptr, t, *offset,
         outs=[jax.ShapeDtypeStruct(ring.shape, ring.dtype)],
         shape=shape,
         weighted=bool(weighted),
@@ -467,7 +494,7 @@ def csr_delay_deliver_layout_p_call(
         weight_info=jax.ShapeDtypeStruct(data.shape, data.dtype),
         indices_info=jax.ShapeDtypeStruct(indices.shape, indices.dtype),
         indptr_info=jax.ShapeDtypeStruct(indptr.shape, indptr.dtype),
-        col_offset_info=jax.ShapeDtypeStruct(col_offset.shape, col_offset.dtype),
+        **offset_info,
     )
 
 
@@ -478,10 +505,11 @@ Low-level XLA custom-kernel primitive for ``csr_delay_deliver_layout``.
 
 Adds ``w_e * f(x)[row(e)]`` into ``ring[(t + delays[e]) % L, c_e]``
 for every edge of every active row of a :class:`CSRDelayLayout`, with
-``c_e = indices[e]`` (plus ``col_offset[row(e)]`` when ``col_offset`` is not
-empty). Operands are
-``(ring, events, data, indices, indptr, delays, delay_ptr, t, col_offset)``;
-static parameters are ``shape`` and ``weighted``.
+``c_e = indices[e]`` (plus ``col_offset[row(e)]`` when the layout has an
+offset). Operands are ``(ring, events, data, indices, indptr, delays,
+delay_ptr, t)``, then ``col_offset`` only when there is an offset (its
+``col_offset_info`` parameter likewise); static parameters are ``shape`` and
+``weighted``.
 
 Backends: ``numba`` (CPU, default; event-driven, in place), ``cuda_raw``
 (GPU, default; active rows compacted, then a delay-major persistent grid with
@@ -498,7 +526,7 @@ csr_delay_deliver_layout_p.def_cuda_raw_kernel(_cuda_kernel, asdefault=True)
 csr_delay_deliver_layout_p.def_kernel('jax_raw', 'cpu', _jax_kernel)
 csr_delay_deliver_layout_p.def_kernel('jax_raw', 'gpu', _jax_kernel)
 csr_delay_deliver_layout_p.def_kernel('jax_raw', 'tpu', _jax_kernel)
-csr_delay_deliver_layout_p.def_jvp_rule2(_jvp_ring, _jvp_events, _jvp_data, None, None, None, None, None, None)
+csr_delay_deliver_layout_p.def_jvp_rule(_jvp)
 csr_delay_deliver_layout_p.def_transpose_rule(_transpose_rule)
 csr_delay_deliver_layout_p.def_batching_rule(_batching_rule)
 csr_delay_deliver_layout_p.def_call(csr_delay_deliver_layout_p_call)
