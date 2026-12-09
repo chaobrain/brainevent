@@ -311,6 +311,108 @@ class TestForward:
 
 
 # ---------------------------------------------------------------------------
+# Per-row column offsets: block-diagonal layouts with member-relative columns (#274)
+# ---------------------------------------------------------------------------
+
+def _offset_block(idx_dtype, n_member, n_slots=5, seed=0):
+    """Three members of a block-diagonal layout, each with ``n_member`` columns: the absolute
+    ``int32`` layout, the same edges as ``idx_dtype`` member columns plus a per-row offset, and the
+    original-order inputs. The offsets carry the columns past 256 and 65 536."""
+    rng = np.random.default_rng(seed)
+    sizes = (4, 3, 5)
+    q0 = np.repeat(np.arange(len(sizes), dtype=np.int32) * n_member, sizes)
+    n_pre, n_post = sum(sizes), len(sizes) * n_member
+    ipt = np.concatenate([[0], np.cumsum(rng.integers(1, 9, n_pre))]).astype(np.int32)
+    nse = int(ipt[-1])
+    rows = np.repeat(np.arange(n_pre), np.diff(ipt))
+    cols = rng.integers(0, n_member, nse).astype(np.int32)
+    cols[-1] = n_member - 1  # the largest member column, in the last member
+    idx = cols + q0[rows]
+    dl = rng.integers(0, n_slots, nse).astype(np.int32)
+    # integer values: every sum is exact, in any order of the CUDA kernel's atomic adds
+    w = jnp.asarray(rng.integers(-8, 9, nse), jnp.float32)
+    wide = CSRDelayLayout.build(w, idx, ipt, dl, n_slots=n_slots, shape=(n_pre, n_post))
+    member = np.asarray(wide.indices) - q0[rows]  # build keeps every edge in its row
+    assert member.max() == n_member - 1 and idx.max() >= (256 if idx_dtype == np.uint8 else 65536)
+    lay = CSRDelayLayout(wide.data, jnp.asarray(member.astype(idx_dtype)), wide.indptr, wide.delays,
+                         wide.delay_ptr, wide.perm, shape=wide.shape, col_offset=jnp.asarray(q0))
+    return lay, wide, (w, idx, ipt, dl)
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+@pytest.mark.parametrize('idx_dtype,n_member', [(np.uint8, 200), (np.uint16, 30_000)])
+def test_col_offset_delivers_as_absolute_int32_columns(backend, idx_dtype, n_member):
+    """``col_offset[row] + indices`` delivers, and differentiates (``jax.grad`` and ``jax.jvp`` with
+    respect to the events and the data), bit for bit as the absolute ``int32`` columns."""
+    lay, wide, (w, idx, ipt, dl) = _offset_block(idx_dtype, n_member)
+    assert lay.indices.dtype == idx_dtype and wide.indices.dtype == jnp.int32 and wide.col_offset is None
+    rng = np.random.default_rng(1)
+    n_slots, n_post = lay.n_slots, lay.shape[1]
+    ring = jnp.asarray(rng.integers(-4, 5, (n_slots, n_post)), jnp.float32)
+    ct = jnp.asarray(rng.integers(-3, 4, (n_slots, n_post)), jnp.float32)
+    ev = jnp.asarray([2., 0., 1., -1., 0., 3., 1., 0., 2., 1., -2., 1.], jnp.float32)
+    for t in (0, n_slots - 1):
+        for weighted in (False, True):
+            def run(layout, x, data):
+                return csr_delay_deliver_layout(ring, x, layout.with_data(data), t, weighted=weighted,
+                                                backend=backend)
+
+            got = run(lay, ev, w)
+            np.testing.assert_array_equal(np.asarray(got), np.asarray(run(wide, ev, w)))
+            np.testing.assert_array_equal(np.asarray(got), reference(ring, ev, w, idx, ipt, dl, t, weighted=weighted))
+
+            def loss(layout):
+                return lambda x, data: jnp.sum(ct * run(layout, x, data))
+
+            g, g_wide = (jax.grad(loss(x), argnums=(0, 1))(ev, w) for x in (lay, wide))
+            for a, b in zip(g, g_wide):
+                assert np.any(np.asarray(a) != 0)
+                np.testing.assert_array_equal(np.asarray(a), np.asarray(b))
+            tangents = (jnp.asarray(rng.integers(-2, 3, ev.shape), jnp.float32),
+                        jnp.asarray(rng.integers(-2, 3, w.shape), jnp.float32))
+            _, j = jax.jvp(lambda x, data: run(lay, x, data), (ev, w), tangents)
+            _, j_wide = jax.jvp(lambda x, data: run(wide, x, data), (ev, w), tangents)
+            assert np.any(np.asarray(j) != 0)
+            np.testing.assert_array_equal(np.asarray(j), np.asarray(j_wide))
+
+
+@pytest.mark.parametrize('backend', BACKENDS)
+def test_col_offset_under_vmap_and_jit(backend):
+    """A batch of events (``vmap``), and the offset carried through ``jit`` as a pytree leaf."""
+    lay, wide, _ = _offset_block(np.uint8, 200)
+    evs = jnp.asarray(np.stack([make_events(lay.shape[0], 'bool', seed=s) for s in range(3)]))
+    ring = jnp.zeros((lay.n_slots, lay.shape[1]), jnp.float32)
+
+    def deliver(layout):
+        return jax.jit(jax.vmap(lambda x, lo: csr_delay_deliver_layout(ring, x, lo, 2, backend=backend),
+                                in_axes=(0, None)))(evs, layout)
+
+    got = deliver(lay)
+    assert np.any(np.asarray(got) != 0)
+    np.testing.assert_array_equal(np.asarray(got), np.asarray(deliver(wide)))
+
+
+def test_col_offset_is_a_leaf_kept_by_with_data_and_validated():
+    lay, wide, _ = _offset_block(np.uint8, 200)
+    assert len(jax.tree_util.tree_leaves(lay)) == len(jax.tree_util.tree_leaves(wide)) + 1
+    back = jax.tree_util.tree_unflatten(*reversed(jax.tree_util.tree_flatten(lay)))
+    assert back.col_offset is lay.col_offset and back.shape == lay.shape
+    assert lay.with_data(lay.original_data()).col_offset is lay.col_offset
+    args = (jnp.zeros((lay.n_slots, lay.shape[1])), jnp.ones(lay.shape[0], bool), lay.data, lay.indices,
+            lay.indptr, lay.delays, lay.delay_ptr, 0)
+    kw = dict(shape=lay.shape, backend='jax_raw')
+    with pytest.raises(ValueError, match='col_offset must have shape'):
+        csr_delay_deliver_layout_p_call(*args, col_offset=lay.col_offset[:-1], **kw)
+    wrong = jnp.int64 if jax.config.jax_enable_x64 else jnp.uint32  # int64 is int32 without x64
+    with pytest.raises(TypeError, match='col_offset dtype'):
+        csr_delay_deliver_layout_p_call(*args, col_offset=lay.col_offset.astype(wrong), **kw)
+    # the integer offset has no tangent space; the transpose rule refuses it as an undefined primal
+    with pytest.raises(ValueError, match='with respect to col_offset'):
+        _transpose_rule([args[0]], ad.UndefinedPrimal(_aval(args[0])), *args[1:],
+                        ad.UndefinedPrimal(_aval(lay.col_offset)), shape=lay.shape, weighted=False)
+
+
+# ---------------------------------------------------------------------------
 # Units: the ring keeps its unit and dtype
 # ---------------------------------------------------------------------------
 

@@ -155,6 +155,12 @@ class CSRDelayLayout:
         layout position ``k``. ``None`` (default) means the identity.
     shape : tuple of int
         ``(n_pre, n_post)``.
+    col_offset : jax.Array or None, optional
+        Shape ``(n_pre,)``, ``int32``: an edge of row ``i`` targets column
+        ``col_offset[i] + indices[e]``. ``None`` (default) means no offset.
+        It lets a block-diagonal layout keep each block's indices narrow
+        (``uint8`` or ``uint16`` relative to the block) while ``n_post``
+        spans all blocks. :meth:`build` never sets it.
 
     Attributes
     ----------
@@ -178,8 +184,9 @@ class CSRDelayLayout:
     a trace; it does not validate them. Arrays that :meth:`build` did not make
     must satisfy its postconditions: rows sorted by delay, delays in
     ``[0, L)``, ``delay_ptr`` consistent with ``indptr`` and ``delays``, and
-    column indices in ``[0, n_post)``. The ``cuda_raw`` backend reads
-    ``delay_ptr`` and ``indices`` without bounds checks. Every backend reads
+    columns (``col_offset[i] + indices[e]`` with an offset) in
+    ``[0, n_post)``. The ``cuda_raw`` backend reads ``delay_ptr``,
+    ``indices`` and ``col_offset`` without bounds checks. Every backend reads
     ``uint8`` or ``uint16`` indices and delays by value: one or two bytes per
     edge each, with the delivery of ``int32`` arrays.
 
@@ -200,13 +207,15 @@ class CSRDelayLayout:
         Array([1., 2., 3.], dtype=float32)
     """
 
-    def __init__(self, data, indices, indptr, delays, delay_ptr, perm=None, *, shape: MatrixShape):
+    def __init__(self, data, indices, indptr, delays, delay_ptr, perm=None, *, shape: MatrixShape,
+                 col_offset=None):
         self.data = data
         self.indices = indices
         self.indptr = indptr
         self.delays = delays
         self.delay_ptr = delay_ptr
         self.perm = perm
+        self.col_offset = col_offset
         self.shape: Tuple[int, int] = (int(shape[0]), int(shape[1]))
 
     @property
@@ -223,11 +232,13 @@ class CSRDelayLayout:
         return f'{type(self).__name__}(shape={self.shape}, nse={self.nse}, n_slots={self.n_slots})'
 
     def tree_flatten(self):
-        return (self.data, self.indices, self.indptr, self.delays, self.delay_ptr, self.perm), self.shape
+        children = (self.data, self.indices, self.indptr, self.delays, self.delay_ptr, self.perm, self.col_offset)
+        return children, self.shape
 
     @classmethod
     def tree_unflatten(cls, shape, children):
-        return cls(*children, shape=shape)
+        *arrays, col_offset = children
+        return cls(*arrays, shape=shape, col_offset=col_offset)
 
     @classmethod
     def build(
@@ -421,7 +432,7 @@ class CSRDelayLayout:
         -------
         CSRDelayLayout
             The layout with ``data[perm]`` as its weights; the structure
-            arrays are shared.
+            arrays (``col_offset`` included) are shared.
 
         Raises
         ------
@@ -451,6 +462,7 @@ class CSRDelayLayout:
             data = _take(data, self.perm)
         return CSRDelayLayout(
             data, self.indices, self.indptr, self.delays, self.delay_ptr, self.perm, shape=self.shape,
+            col_offset=self.col_offset,
         )
 
     def original_data(self) -> Data:
@@ -548,9 +560,10 @@ def csr_delay_deliver_layout(
 
     Adds, for every edge ``e`` of every active row::
 
-        ring_new[(t + d_e) % L, indices[e]] += w_e * f(x)[row(e)]
+        ring_new[(t + d_e) % L, c_e] += w_e * f(x)[row(e)]
 
-    with ``f(x)`` the activity mask (binary mode, ``x != 0``, so NaN and
+    with ``c_e = indices[e]``, or ``col_offset[row(e)] + indices[e]`` if the
+    layout has a column offset, and ``f(x)`` the activity mask (binary mode, ``x != 0``, so NaN and
     negative values are active) or the event value (weighted mode). The ring
     is neither cleared nor read: the caller owns it and the time step.
 
@@ -635,13 +648,13 @@ def csr_delay_deliver_layout(
     return _csr_delay_deliver_layout_jit(
         ring, events, layout.data, layout.indices, layout.indptr, layout.delays, layout.delay_ptr,
         _host_time(t, layout.n_slots),
-        shape=layout.shape, weighted=weighted, backend=backend,
+        shape=layout.shape, weighted=weighted, backend=backend, col_offset=layout.col_offset,
     )
 
 
 @namescope(static_argnames=('shape', 'weighted'))
 def _csr_delay_deliver_layout_jit(
-    ring, events, data, indices, indptr, delays, delay_ptr, t, *, shape, weighted, backend=None,
+    ring, events, data, indices, indptr, delays, delay_ptr, t, *, shape, weighted, backend=None, col_offset=None,
 ):
     data, data_unit = u.split_mantissa_unit(data)
     events, event_unit = u.split_mantissa_unit(events)
@@ -659,6 +672,6 @@ def _csr_delay_deliver_layout_jit(
         data = data.astype(ring_values.dtype)
     res = csr_delay_deliver_layout_p_call(
         ring_values, events, data, indices, indptr, delays, delay_ptr, t,
-        shape=shape, weighted=weighted, backend=backend,
+        shape=shape, weighted=weighted, backend=backend, col_offset=col_offset,
     )[0]
     return u.Quantity(res, unit=ring_unit) if isinstance(ring, u.Quantity) else res
