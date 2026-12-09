@@ -45,6 +45,10 @@ one explicit scheduler configuration (`CSRConfig`) in place of
 
 ### Changed
 
+- `CSRDelayLayout.build` stores `indices` and `delays` in the narrowest of
+  `uint8`, `uint16` and `int32` that holds `[0, n_post)` and `[0, n_slots)`:
+  one or two bytes per edge each instead of four for up to 65536 columns or
+  slots (#271).
 - CSR scheduling uses one immutable `CSRConfig` for MV and hybrid MM.
   The separate `MVSchedule` and private plan/record/auxiliary classes are
   removed; `config.mv.field` becomes `config.field`. `config.mm_plan(...)`

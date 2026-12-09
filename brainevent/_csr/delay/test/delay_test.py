@@ -262,6 +262,7 @@ class TestForward:
         # integer values: every sum is exact, in any order of the CUDA kernel's atomic adds
         w = jnp.asarray(rng.integers(-8, 9, nse), jnp.float32)
         built = CSRDelayLayout.build(w, idx, ipt, dl, n_slots=n_slots, shape=(n_pre, n_post))
+        assert (built.indices.dtype, built.delays.dtype) == (narrowest(n_post), narrowest(n_slots))
 
         def layout(idx_dtype, delay_dtype):
             return CSRDelayLayout(built.data, built.indices.astype(idx_dtype), built.indptr,
