@@ -384,7 +384,7 @@ def test_col_offset_under_vmap_and_jit(backend):
     ring = jnp.zeros((lay.n_slots, lay.shape[1]), jnp.float32)
 
     def deliver(layout):
-        return jax.jit(jax.vmap(lambda x, l: csr_delay_deliver_layout(ring, x, l, 2, backend=backend),
+        return jax.jit(jax.vmap(lambda x, lo: csr_delay_deliver_layout(ring, x, lo, 2, backend=backend),
                                 in_axes=(0, None)))(evs, layout)
 
     got = deliver(lay)
@@ -403,9 +403,9 @@ def test_col_offset_is_a_leaf_kept_by_with_data_and_validated():
     kw = dict(shape=lay.shape, backend='jax_raw')
     with pytest.raises(ValueError, match='col_offset must have shape'):
         csr_delay_deliver_layout_p_call(*args, col_offset=lay.col_offset[:-1], **kw)
+    wrong = jnp.int64 if jax.config.jax_enable_x64 else jnp.uint32  # int64 is int32 without x64
     with pytest.raises(TypeError, match='col_offset dtype'):
-        csr_delay_deliver_layout_p_call(*args, col_offset=lay.col_offset.astype(jnp.int64 if jax.config.jax_enable_x64
-                                                                                 else jnp.uint32), **kw)
+        csr_delay_deliver_layout_p_call(*args, col_offset=lay.col_offset.astype(wrong), **kw)
     # the integer offset has no tangent space; the transpose rule refuses it as an undefined primal
     with pytest.raises(ValueError, match='with respect to col_offset'):
         _transpose_rule([args[0]], ad.UndefinedPrimal(_aval(args[0])), *args[1:],
