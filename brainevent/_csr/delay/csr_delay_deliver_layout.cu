@@ -29,7 +29,7 @@
  *     ring[(t + d) mod L, off[i] + indices[e]] += w_e * f(x[i])
  *
  * with off = col_offset (a block-diagonal layout keeps narrow block-relative
- * indices, #274), or 0 when col_offset is empty.
+ * indices, #274) in the _offset entry points, and 0 in the others.
  *
  * runs in two kernels:
  *   1. compact the active rows (x != 0, NaN active) into scratch[0:count],
@@ -40,7 +40,8 @@
  *      ring row (t + d) mod L, which stays in L2 while it is updated.
  *
  * Entry points:
- *   csr_delay_deliver_layout_{wt}_{ev}
+ *   csr_delay_deliver_layout_{wt}_{ev}         (no column offset)
+ *   csr_delay_deliver_layout_offset_{wt}_{ev}  (one more operand, col_offset)
  *     wt in {f32, f64, f16, bf16}
  *     ev in {bool (int8 events), float (float32 events),
  *            wv (weighted: events of the weight dtype)}
@@ -49,8 +50,8 @@
  *
  * Operands: ring (L, n_post), events (n_pre,), weights (1,) or (nse,),
  *   indices (nse,) uint8, uint16 or int32, indptr (n_pre + 1,), delay_ptr (n_pre, L),
- *   t (1,) int32 in [0, L), col_offset (n_pre,) or (0,) int32; outputs: ring (aliased to operand 0),
- *   scratch (n_pre + 1,) int32.
+ *   t (1,) int32 in [0, L), then col_offset (n_pre,) int32 in the _offset entry points;
+ *   outputs: ring (aliased to operand 0), scratch (n_pre + 1,) int32.
  */
 
 #include "cuda_common.h"
@@ -203,17 +204,16 @@ static void layout_launch(
 // -------------------------------------------------------------------------
 
 #define FFI_CSR_DELAY_DELIVER_LAYOUT(SUFFIX, WEIGHT_C_T, EVENT_C_T, WEIGHTED)                \
-void csr_delay_deliver_layout##SUFFIX(                                                       \
-    const BE::Tensor ring,                                                                   \
-    const BE::Tensor events,                                                                 \
-    const BE::Tensor weights,                                                                \
-    const BE::Tensor indices,                                                                \
-    const BE::Tensor indptr,                                                                 \
-    const BE::Tensor delay_ptr,                                                              \
-    const BE::Tensor t,                                                                      \
-    const BE::Tensor col_offset,                                                             \
-    BE::Tensor out_ring,                                                                     \
-    BE::Tensor scratch,                                                                      \
+static void csr_delay_deliver_layout_body##SUFFIX(                                           \
+    const BE::Tensor& events,                                                                \
+    const BE::Tensor& weights,                                                               \
+    const BE::Tensor& indices,                                                               \
+    const BE::Tensor& indptr,                                                                \
+    const BE::Tensor& delay_ptr,                                                             \
+    const BE::Tensor& t,                                                                     \
+    const BE::Tensor* col_offset,                                                            \
+    BE::Tensor& out_ring,                                                                    \
+    BE::Tensor& scratch,                                                                     \
     int64_t stream                                                                           \
 ) {                                                                                          \
     BE_CHECK(delay_ptr.dtype() == indptr.dtype())                                            \
@@ -222,9 +222,6 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     BE_CHECK(t.dtype() == BE::DType::Int32)                                                  \
         << "[be] csr_delay_deliver_layout requires an int32 t, got "                         \
         << BE::dtype_name(t.dtype());                                                        \
-    BE_CHECK(col_offset.dtype() == BE::DType::Int32)                                         \
-        << "[be] csr_delay_deliver_layout requires an int32 col_offset, got "                \
-        << BE::dtype_name(col_offset.dtype());                                               \
     BE_CHECK(scratch.dtype() == BE::DType::Int32)                                            \
         << "[be] csr_delay_deliver_layout requires an int32 scratch buffer";                 \
     BE_CHECK(out_ring.ndim() == 2) << "[be] csr_delay_deliver_layout ring must be 2-D";      \
@@ -236,8 +233,13 @@ void csr_delay_deliver_layout##SUFFIX(                                          
         << "[be] csr_delay_deliver_layout scratch must have n_pre + 1 entries";              \
     BE_CHECK(delay_ptr.size(0) == static_cast<int64_t>(n_pre) * L)                           \
         << "[be] csr_delay_deliver_layout delay_ptr must have n_pre * L entries";            \
-    BE_CHECK(col_offset.size(0) == 0 || col_offset.size(0) == static_cast<int64_t>(n_pre))   \
-        << "[be] csr_delay_deliver_layout col_offset must have 0 or n_pre entries";          \
+    if (col_offset != nullptr) {                                                             \
+        BE_CHECK(col_offset->dtype() == BE::DType::Int32)                                    \
+            << "[be] csr_delay_deliver_layout requires an int32 col_offset, got "            \
+            << BE::dtype_name(col_offset->dtype());                                          \
+        BE_CHECK(col_offset->size(0) == static_cast<int64_t>(n_pre))                         \
+            << "[be] csr_delay_deliver_layout col_offset must have n_pre entries";           \
+    }                                                                                        \
     int64_t nse = static_cast<int64_t>(indices.size(0));                                     \
     if (n_pre <= 0 || nse == 0 || L <= 0 || n_post <= 0) return;                             \
     bool homo = (weights.size(0) == 1);                                                      \
@@ -246,8 +248,8 @@ void csr_delay_deliver_layout##SUFFIX(                                          
     const WEIGHT_C_T* d_w = static_cast<const WEIGHT_C_T*>(weights.data_ptr());              \
     int32_t* d_scratch = static_cast<int32_t*>(scratch.data_ptr());                          \
     const int32_t* d_t = static_cast<const int32_t*>(t.data_ptr());                          \
-    const int32_t* d_off = col_offset.size(0) == 0                                           \
-        ? nullptr : static_cast<const int32_t*>(col_offset.data_ptr());                      \
+    const int32_t* d_off = col_offset == nullptr                                             \
+        ? nullptr : static_cast<const int32_t*>(col_offset->data_ptr());                     \
     LAYOUT_DISPATCH_INDICES(indices.dtype(), IdxT, {                                        \
     const IdxT* d_idx = static_cast<const IdxT*>(indices.data_ptr());                       \
     BE_DISPATCH_CSR_INDPTR(indptr.dtype(), IndptrT, {                                        \
@@ -262,29 +264,73 @@ void csr_delay_deliver_layout##SUFFIX(                                          
         }                                                                                    \
     });                                                                                      \
     });                                                                                      \
+}                                                                                            \
+void csr_delay_deliver_layout##SUFFIX(                                                       \
+    const BE::Tensor ring,                                                                   \
+    const BE::Tensor events,                                                                 \
+    const BE::Tensor weights,                                                                \
+    const BE::Tensor indices,                                                                \
+    const BE::Tensor indptr,                                                                 \
+    const BE::Tensor delay_ptr,                                                              \
+    const BE::Tensor t,                                                                      \
+    BE::Tensor out_ring,                                                                     \
+    BE::Tensor scratch,                                                                      \
+    int64_t stream                                                                           \
+) {                                                                                          \
+    csr_delay_deliver_layout_body##SUFFIX(                                                   \
+        events, weights, indices, indptr, delay_ptr, t, nullptr, out_ring, scratch, stream); \
+}                                                                                            \
+void csr_delay_deliver_layout_offset##SUFFIX(                                                \
+    const BE::Tensor ring,                                                                   \
+    const BE::Tensor events,                                                                 \
+    const BE::Tensor weights,                                                                \
+    const BE::Tensor indices,                                                                \
+    const BE::Tensor indptr,                                                                 \
+    const BE::Tensor delay_ptr,                                                              \
+    const BE::Tensor t,                                                                      \
+    const BE::Tensor col_offset,                                                             \
+    BE::Tensor out_ring,                                                                     \
+    BE::Tensor scratch,                                                                      \
+    int64_t stream                                                                           \
+) {                                                                                          \
+    csr_delay_deliver_layout_body##SUFFIX(                                                   \
+        events, weights, indices, indptr, delay_ptr, t, &col_offset, out_ring, scratch,      \
+        stream);                                                                             \
 }
 
-// @BE csr_delay_deliver_layout_f32_bool arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f32_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_bool, float, int8_t, false)
-// @BE csr_delay_deliver_layout_f32_float arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f32_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_float, float, float, false)
-// @BE csr_delay_deliver_layout_f32_wv arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f32_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f32_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f32_wv, float, float, true)
-// @BE csr_delay_deliver_layout_f64_bool arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f64_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_bool, double, int8_t, false)
-// @BE csr_delay_deliver_layout_f64_float arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f64_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_float, double, float, false)
-// @BE csr_delay_deliver_layout_f64_wv arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f64_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f64_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f64_wv, double, double, true)
-// @BE csr_delay_deliver_layout_f16_bool arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f16_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_bool, __half, int8_t, false)
-// @BE csr_delay_deliver_layout_f16_float arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f16_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_float, __half, float, false)
-// @BE csr_delay_deliver_layout_f16_wv arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_f16_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_f16_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_f16_wv, __half, __half, true)
-// @BE csr_delay_deliver_layout_bf16_bool arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_bool arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_bf16_bool arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_bool, __nv_bfloat16, int8_t, false)
-// @BE csr_delay_deliver_layout_bf16_float arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_float arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_bf16_float arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_float, __nv_bfloat16, float, false)
-// @BE csr_delay_deliver_layout_bf16_wv arg arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_bf16_wv arg arg arg arg arg arg arg ret ret stream
+// @BE csr_delay_deliver_layout_offset_bf16_wv arg arg arg arg arg arg arg arg ret ret stream
 FFI_CSR_DELAY_DELIVER_LAYOUT(_bf16_wv, __nv_bfloat16, __nv_bfloat16, true)
