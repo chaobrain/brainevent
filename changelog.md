@@ -174,7 +174,7 @@ one explicit scheduler configuration (`CSRConfig`) in place of
 - The CUDA delay kernel no longer overflows int32 indexing on very long rings.
 - Reloading a kernel after the host compiler was upgraded in place while the
   process runs (for example by the system's package manager) no longer raises
-  `KernelRegistrationError`. The compiler versions stay in the cache key, so
+  `KernelRegistrationError` (#278). The compiler versions stay in the cache key, so
   the module is rebuilt, but not in the registration identity.
 
 ## [0.4.2] - 2026-11-09
