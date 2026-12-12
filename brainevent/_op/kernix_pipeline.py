@@ -203,6 +203,16 @@ def _extra_include_headers(
     return ordered, []
 
 
+def _content_id(key_inputs: dict) -> str:
+    """Registration identity of a build: its cache key without the compiler versions.
+
+    A compiler upgraded in place while the process runs (the system's package
+    manager) changes the cache key, so the module is rebuilt, but not the kernel,
+    so re-registering its targets must be a no-op rather than refused.
+    """
+    return f"key:{_get_cache().cache_key(**key_inputs)}"
+
+
 def _register_targets(
     specs: list[FunctionSpec],
     module: CompiledModule,
@@ -223,9 +233,10 @@ def _register_targets(
     per-path short-circuit is bypassed so the (possibly rebuilt-in-place)
     artefact is handed to :func:`register_ffi_target`, which compares
     *content_id* — the deterministic compilation cache key (source, ABI specs,
-    headers, build options).  Unchanged source therefore re-registers as an
-    idempotent no-op even when the recompiled ``.so`` bytes differ (compilers
-    embed build paths/timestamps); a name already taken by *different* content
+    headers, build options) without the compiler versions (:func:`_content_id`).
+    Unchanged source therefore re-registers as an idempotent no-op even when the
+    recompiled ``.so`` bytes differ (compilers embed build paths/timestamps, or
+    were upgraded in place); a name already taken by *different* content
     raises ``KernelRegistrationError`` from ``register_ffi_target`` — a live
     re-point is refused deterministically on this JAX (see its Notes); the
     caller must use a distinct ``name=`` / ``target_prefix=``.
@@ -380,10 +391,9 @@ def load_cuda_inline(
     # rebuilds; also the resolved specs, include search path, injected-header
     # bytes, and the jaxlib FFI ABI version — see CompilationCache.cache_key).
     cuda_ldflags = _cuda_runtime_lib_linker_search_flags(toolchain.cuda_home)
-    cache_key = _get_cache().cache_key(
+    key_inputs = dict(
         source=user_source,
         arch=arch_key,
-        cxx_version=f"{toolchain.nvcc_version}|{toolchain.cxx_version}",
         extra_cflags=(
             (extra_cuda_cflags or [])
             + [f"-O{optimization_level}"]
@@ -396,6 +406,8 @@ def load_cuda_inline(
         specs=_serialize_specs(specs),
         extra_digests=inc_header_digests,
     )
+    cache_key = _get_cache().cache_key(
+        cxx_version=f"{toolchain.nvcc_version}|{toolchain.cxx_version}", **key_inputs)
 
     # Check cache
     cached_so = None if force_rebuild else _get_cache().lookup(name, cache_key)
@@ -447,7 +459,7 @@ def load_cuda_inline(
         _register_targets(
             specs, module, so_path, name, target_prefix,
             platform="CUDA", replace=replace or force_rebuild,
-            content_id=f"key:{cache_key}",
+            content_id=_content_id(key_inputs),
         )
 
     return module
@@ -612,10 +624,9 @@ def load_cpp_inline(
 
     # Cache key (resolved specs, include search path, injected-header bytes, and
     # the jaxlib FFI ABI version participate — see CompilationCache.cache_key).
-    cache_key = _get_cache().cache_key(
+    key_inputs = dict(
         source=user_source,
         arch="cpu",
-        cxx_version=toolchain.cxx_version,
         extra_cflags=extra_cflags,
         extra_ldflags=extra_ldflags,
         extra_include_paths=extra_include_paths,
@@ -623,6 +634,7 @@ def load_cpp_inline(
         specs=_serialize_specs(specs),
         extra_digests=inc_header_digests,
     )
+    cache_key = _get_cache().cache_key(cxx_version=toolchain.cxx_version, **key_inputs)
 
     cached_so = None if force_rebuild else _get_cache().lookup(name, cache_key)
 
@@ -664,7 +676,7 @@ def load_cpp_inline(
         _register_targets(
             specs, module, so_path, name, target_prefix,
             platform="cpu", replace=replace or force_rebuild,
-            content_id=f"key:{cache_key}",
+            content_id=_content_id(key_inputs),
         )
 
     return module

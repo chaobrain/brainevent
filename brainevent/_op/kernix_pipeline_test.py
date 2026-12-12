@@ -343,6 +343,32 @@ def test_add_one_cpu_jit(cpu_add_one_module):
     np.testing.assert_allclose(np.asarray(result), expected)
 
 
+_UPGRADE_LOADS = {
+    "cpu": lambda: brainevent.load_cpp_inline(
+        name="test_cpu_compiler_upgrade", cpp_sources=ADD_ONE_SRC, functions=["add_one_cpu"]),
+    "cuda": lambda: brainevent.load_cuda_inline(
+        name="test_cuda_compiler_upgrade", cuda_sources=PIPELINE_CUDA_SRC,
+        functions={"vector_add": ["arg", "arg", "ret", "stream"]}),
+}
+
+
+@_skip_on_windows
+@pytest.mark.parametrize("kind", ["cpu", pytest.param("cuda", marks=requires_gpu)])
+def test_compiler_upgraded_mid_process_reloads_a_registered_kernel(kind, monkeypatch):
+    """A host compiler upgraded in place while the process runs (same path, new
+    ``--version`` banner, e.g. by the system's package manager) gives the kernel
+    a new cache key but not new code: reloading it builds the new artefact and
+    re-registers as a no-op instead of raising ``KernelRegistrationError``."""
+    from brainevent._op import kernix_toolchain as kt
+
+    banner = ["g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0"]
+    monkeypatch.setattr(kt, "_cxx_version", lambda cxx: banner[0])
+    first = _UPGRADE_LOADS[kind]()
+    banner[0] = "g++ (Ubuntu 13.3.0-6ubuntu2~24.04.2) 13.3.0"
+    second = _UPGRADE_LOADS[kind]()
+    assert second.path != first.path
+
+
 @_skip_on_windows
 def test_explicit_dict_form():
     """CPU kernel with explicit dict-form functions."""
