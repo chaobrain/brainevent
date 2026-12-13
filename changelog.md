@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-The CSR, TCSR, SDDMM and delay code moves into functional subpackages, with
-one explicit scheduler configuration (`CSRConfig`) in place of
-`HybridConfig`. Event weight gradients now follow the event type alone.
+## [0.5.0] - 2026-12-13
+
+A minor release with breaking changes: `HybridConfig` and the non-layout
+delay delivery are removed (see Removed). The CSR, TCSR, SDDMM and delay code
+moves into functional subpackages, with one explicit scheduler configuration
+(`CSRConfig`) in place of `HybridConfig`. Event weight gradients now follow
+the event type alone. Numba CPU kernels run from a compiled entry after their
+first call, and CSR delay layouts take narrow indices and a per-row column
+offset.
+
+**Requirements:** unchanged from 0.4.2: Python ≥ 3.12, `jax` ≥ 0.9.0
+(validated through 0.12.x), `brainunit` ≥ 0.0.8, `numpy` ≥ 2.0.
 
 ### Added
 
