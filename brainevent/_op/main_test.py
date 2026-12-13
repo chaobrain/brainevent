@@ -522,6 +522,63 @@ def test_resolve_backend_follows_the_deterministic_flag(monkeypatch):
     assert prim.resolve_backend('gpu', 'cuda_raw') == 'cuda_raw'
 
 
+@pytest.fixture
+def without_numba(monkeypatch):
+    """Run as on a plain install, where numba (the ``cpu`` extra) is missing (#285)."""
+    from brainevent._op import numba_ffi
+    monkeypatch.setattr(numba_ffi, 'numba_installed', False)
+    monkeypatch.setitem(sys.modules, 'numba', None)  # ``import numba`` now raises
+    monkeypatch.setattr(binary_csrmv_p, '_warned_backends', set())
+    jax.clear_caches()  # lower again instead of reusing a numba executable
+    yield
+    jax.clear_caches()
+
+
+def _numba_warnings(caught):
+    return [str(w.message) for w in caught if 'numba is not installed' in str(w.message)]
+
+
+def test_285_default_cpu_backend_falls_back_to_jax_raw_without_numba(without_numba):
+    rng = np.random.default_rng(285)
+    dense = ((rng.random((13, 11)) < 0.4) * rng.random((13, 11))).astype(np.float32)
+    rows, cols = np.nonzero(dense)
+    indptr = jnp.asarray(np.searchsorted(rows, np.arange(14)), dtype=jnp.int32)
+    data, indices = jnp.asarray(dense[rows, cols]), jnp.asarray(cols, dtype=jnp.int32)
+    v = jax.device_put(jnp.asarray(rng.random(11) < 0.5), jax.devices('cpu')[0])
+    call = functools.partial(brainevent.binary_csrmv, data, indices, indptr, v, shape=(13, 11))
+
+    assert binary_csrmv_p.resolve_backend('cpu') == 'jax_raw'
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        out = call()
+        jax.clear_caches()
+        call()  # a second lowering does not warn again
+    text = _numba_warnings(caught)
+    assert len(text) == 1 and 'pip install brainevent[cpu]' in text[0], text
+    np.testing.assert_allclose(out, call(backend='jax_raw'), rtol=1e-6)
+    np.testing.assert_allclose(out, dense @ np.asarray(v, dtype=np.float32), rtol=1e-5)
+
+    # An explicit request for numba, per call or global, still fails.
+    with pytest.raises(KernelCompilationError, match='numba'):
+        call(backend='numba')
+    try:
+        set_backend('cpu', 'numba')
+        with pytest.raises(KernelCompilationError, match='numba'):
+            call()
+    finally:
+        clear_backends()
+
+
+def test_285_without_numba_a_primitive_without_jax_raw_keeps_numba(without_numba):
+    prim = XLACustomKernel('p285_numba_only_probe')
+    prim.def_kernel('numba', 'cpu', _offset_kernel_generator(1.0))
+    prim.def_kernel(DETERMINISTIC_GPU_BACKEND, 'gpu', _offset_kernel_generator(2.0))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter('always')
+        assert prim._resolve_backend('cpu') == 'numba'
+    assert not _numba_warnings(caught)
+
+
 _REPRODUCIBILITY_PROBE = r'''
 import jax, jax.numpy as jnp, numpy as np
 import brainevent
