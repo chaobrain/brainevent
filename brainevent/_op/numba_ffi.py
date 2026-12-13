@@ -968,9 +968,10 @@ class NumbaCpuFfiHandler:
 
         # Create the ctypes callback - must be stored as an attribute to prevent GC
         self._callback = _FFI_CALLBACK_TYPE(self._ffi_callback)
-        # The compiled entry (#228): None until the first successful call
-        # builds it, False if this target has none. The gate tries the slot's
-        # entry before the Python callback; both must live as long as XLA.
+        # The compiled entry (#228): None until it is compiled, False if this
+        # target has none. The first successful call publishes it to the slot,
+        # whose entry the gate tries before the Python callback; both must
+        # live as long as XLA.
         self._native = None
         self._native_slot = ctypes.c_uint64(0)
         self._native_error = XLA_FFI_Error_Create_Args(
@@ -1051,8 +1052,10 @@ class NumbaCpuFfiHandler:
             # only on its own call-local input/output arrays, so concurrent XLA
             # worker threads cannot race here (H7).
             self.kernel(*input_arrays, *output_arrays)
-            if self._native is None:
+            if self._native is None:  # nothing compiled it on the calling thread
                 self._build_native(tuple(input_specs), tuple(output_specs))
+            if self._native and not self._native_slot.value:
+                self._native_slot.value = self._native.address
 
         except Exception as exc:  # noqa: BLE001 - surfaced to XLA as an FFI error
             traceback.print_exc()
@@ -1075,13 +1078,46 @@ class NumbaCpuFfiHandler:
 
         return None  # success
 
+    def _compile(self, input_specs, output_specs) -> None:
+        """Compile the kernel and its entry for these buffers on this thread.
+
+        Parameters
+        ----------
+        input_specs, output_specs : tuple of (numpy.dtype, int)
+            The dtype and rank of each buffer.
+
+        Notes
+        -----
+        :func:`numba_kernel` calls this where the ``ffi_call`` is traced, so
+        that the first call does not run the numba compiler on an XLA thread
+        (#ISSUE): numba's type inference enters ``warnings.catch_warnings``,
+        whose state is process-wide, and its exit there undoes a
+        ``catch_warnings`` the caller opened meanwhile. Buffers of another
+        dtype or rank at run time (a batched ``vmap_method``) still compile on
+        their first call.
+        """
+        import numba
+
+        try:
+            self.kernel.compile(tuple(
+                numba.typeof(np.empty((0,) * rank, dtype)) for dtype, rank in input_specs + output_specs
+            ))
+        except Exception:  # noqa: BLE001 - e.g. compiling disabled; a typing error raises on the first call
+            pass
+        if self._native is None:
+            code = {dtype: code for code, dtype in _XLA_FFI_DTYPE_TO_NUMPY.items()}
+            self._build_native(
+                tuple((code.get(dtype), rank) for dtype, rank in input_specs),
+                tuple((code.get(dtype), rank) for dtype, rank in output_specs),
+            )
+
     def _build_native(self, input_specs, output_specs) -> None:
-        """Compile the entry for one call's buffers and publish it to the gate.
+        """Compile the entry for one call's buffers.
 
         Parameters
         ----------
         input_specs, output_specs : tuple of (int, int)
-            The XLA dtype code and rank of each buffer of a successful call.
+            The XLA dtype code and rank of each buffer.
 
         Notes
         -----
@@ -1090,8 +1126,9 @@ class NumbaCpuFfiHandler:
         launches from overlapping (the workqueue threading layer aborts on
         concurrent launches), and buffers of dtypes numba cannot view.
         """
-        # shortcut: one entry per target, for the first call's dtypes and ranks;
-        # other calls of the target take the Python path. Build one entry per
+        # shortcut: one entry per target, for the dtypes and ranks of its first
+        # traced call (or, for a target nothing traced, its first call); other
+        # calls of the target take the Python path. Build one entry per
         # signature if a target is called with mixed signatures in hot loops.
         self._native = False
         options = getattr(self.kernel, 'targetoptions', None)
@@ -1107,7 +1144,6 @@ class NumbaCpuFfiHandler:
         except Exception:  # noqa: BLE001 - the Python path stays correct
             return
         self._native = entry  # keeps the compiled code alive
-        self._native_slot.value = entry.address
 
 
 # XLA dtype codes the compiled entry views; numba has no float16/bfloat16 arrays.
@@ -1454,6 +1490,10 @@ def numba_kernel(
         # register FFI target
         target_name, out_types = _register_numba_cpu_ffi_target(
             kernel, input_shapes, input_dtypes, output_shapes, output_dtypes,
+        )
+        _NUMBA_CPU_FFI_HANDLES[target_name]._compile(
+            tuple(zip(input_dtypes, map(len, input_shapes))),
+            tuple(zip(output_dtypes, map(len, output_shapes))),
         )
 
         # call FFI with typed FFI protocol
