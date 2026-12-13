@@ -14,7 +14,7 @@ import threading
 import traceback
 import warnings
 from ctypes import c_void_p, c_int, c_int32, c_int64, c_uint32, c_size_t, c_char_p, POINTER, Structure, CFUNCTYPE
-from typing import TYPE_CHECKING, Callable, Dict, Optional, Sequence, Tuple
+from typing import TYPE_CHECKING, Any, Callable, Dict, Optional, Sequence, Tuple
 
 import jax
 import ml_dtypes
@@ -972,7 +972,7 @@ class NumbaCpuFfiHandler:
         # target has none. The first successful call publishes it to the slot,
         # whose entry the gate tries before the Python callback; both must
         # live as long as XLA.
-        self._native = None
+        self._native: Any = None  # a numba cfunc once compiled
         self._native_slot = ctypes.c_uint64(0)
         self._native_error = XLA_FFI_Error_Create_Args(
             struct_size=ctypes.sizeof(XLA_FFI_Error_Create_Args),

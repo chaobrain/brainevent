@@ -474,7 +474,8 @@ def csr_delay_deliver_layout_p_call(
         raise TypeError(f't must be an integer scalar; got shape {t.shape} and dtype {t.dtype}.')
 
     # An operand only when given: without it the program is the one built before the offset existed.
-    offset, offset_info = (), {}
+    offset: tuple[jax.Array, ...] = ()
+    offset_info: dict[str, jax.ShapeDtypeStruct] = {}
     if col_offset is not None:
         col_offset = jnp.asarray(col_offset)
         if col_offset.shape != (n_pre,):
