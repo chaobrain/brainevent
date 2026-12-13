@@ -176,6 +176,11 @@ one explicit scheduler configuration (`CSRConfig`) in place of
   process runs (for example by the system's package manager) no longer raises
   `KernelRegistrationError` (#278). The compiler versions stay in the cache key, so
   the module is rebuilt, but not in the registration identity.
+- A `numba_kernel` compiles its kernel, and the compiled entry, on the thread
+  that traces its `ffi_call`, no longer on the XLA thread that runs its first
+  call. numba's type inference enters `warnings.catch_warnings`, and its exit
+  on that thread could undo a `catch_warnings` or `pytest.warns` block the
+  caller had open (#280).
 
 ## [0.4.2] - 2026-11-09
 
