@@ -14,6 +14,7 @@ import re
 import subprocess
 import sys
 import textwrap
+import threading
 import unittest
 import warnings
 from unittest import mock
@@ -2141,3 +2142,36 @@ class TestNativeEntry:
             (y,) = jax.block_until_ready(call(x))
         assert handler._native_slot.value == 0 and calls == [2]
         np.testing.assert_array_equal(y, x)
+
+
+# --- #ISSUE: a kernel's first call does not run the numba compiler on an XLA thread
+
+@pytest.mark.parametrize('parallel', [False, True])
+def test_the_calling_thread_compiles_the_kernel_and_its_entry(parallel):
+    """numba's type inference enters ``warnings.catch_warnings``, whose state is
+    process-wide: on an XLA thread, its exit undoes a ``catch_warnings`` the
+    caller opened meanwhile."""
+    import numba
+
+    @numba.njit(parallel=parallel)
+    def add_seventeen(x, out):
+        for i in numba.prange(out.size):
+            out[i] = x[i] + 17
+
+    threads = []
+    enter = warnings.catch_warnings.__enter__
+
+    def recording_enter(self):
+        threads.append(threading.current_thread().name)
+        return enter(self)
+
+    kernel = numba_kernel(add_seventeen, outs=jax.ShapeDtypeStruct((5,), jnp.float32))
+    # A loop makes XLA:CPU run the program on a worker thread rather than inline.
+    f = jax.jit(lambda x: jax.lax.fori_loop(0, 2, lambda i, y: kernel(y), x))
+    x = jnp.arange(5, dtype=jnp.float32)
+    with mock.patch.object(warnings.catch_warnings, '__enter__', recording_enter):
+        f.lower(x)
+        assert add_seventeen.signatures  # tracing compiled the kernel, before any call
+        y = jax.block_until_ready(f(x))
+    assert threads and set(threads) == {threading.current_thread().name}
+    np.testing.assert_array_equal(y, np.asarray(x) + 34)
