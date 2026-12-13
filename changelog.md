@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-13
+
+A patch release with one fix. On a plain `pip install brainevent`, without
+numba, event ops on CPU run with their pure-JAX `jax_raw` kernel where the
+primitive has one, instead of failing at lowering (#285).
+
+**Requirements:** unchanged from 0.5.0: Python ≥ 3.12, `jax` ≥ 0.9.0
+(validated through 0.12.x), `brainunit` ≥ 0.0.8, `numpy` ≥ 2.0.
+
 ### Fixed
 
 - Event ops on CPU run when numba is not installed (#285). numba is only in
