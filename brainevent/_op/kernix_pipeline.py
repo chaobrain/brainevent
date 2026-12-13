@@ -18,6 +18,7 @@ import shutil
 import sys
 import uuid
 from pathlib import Path
+from typing import TypedDict
 
 import jax
 import jaxlib
@@ -56,6 +57,19 @@ def _get_cache() -> CompilationCache:
     if _cache is None:
         _cache = CompilationCache()
     return _cache
+
+
+class _CacheKeyInputs(TypedDict):
+    """Arguments of :meth:`CompilationCache.cache_key` except the compiler versions."""
+
+    source: str
+    arch: str
+    extra_cflags: list[str] | None
+    extra_ldflags: list[str] | None
+    extra_include_paths: list[str] | None
+    header_paths: list[str] | None
+    specs: str
+    extra_digests: list[str] | None
 
 
 # In-process map of FFI target name -> the so_path it was registered from.
@@ -203,7 +217,7 @@ def _extra_include_headers(
     return ordered, []
 
 
-def _content_id(key_inputs: dict) -> str:
+def _content_id(key_inputs: _CacheKeyInputs) -> str:
     """Registration identity of a build: its cache key without the compiler versions.
 
     A compiler upgraded in place while the process runs (the system's package
@@ -391,7 +405,7 @@ def load_cuda_inline(
     # rebuilds; also the resolved specs, include search path, injected-header
     # bytes, and the jaxlib FFI ABI version — see CompilationCache.cache_key).
     cuda_ldflags = _cuda_runtime_lib_linker_search_flags(toolchain.cuda_home)
-    key_inputs = dict(
+    key_inputs = _CacheKeyInputs(
         source=user_source,
         arch=arch_key,
         extra_cflags=(
@@ -624,7 +638,7 @@ def load_cpp_inline(
 
     # Cache key (resolved specs, include search path, injected-header bytes, and
     # the jaxlib FFI ABI version participate — see CompilationCache.cache_key).
-    key_inputs = dict(
+    key_inputs = _CacheKeyInputs(
         source=user_source,
         arch="cpu",
         extra_cflags=extra_cflags,
