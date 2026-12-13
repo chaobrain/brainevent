@@ -26,6 +26,7 @@ from jax.interpreters import batching, ad, mlir
 
 from brainevent._compatible_import import Primitive, apply_primitive, pvary, varying_axes, with_varying_axes
 from brainevent._error import KernelCompilationError, KernelFallbackExhaustedError
+from brainevent._op import numba_ffi
 from brainevent._op.lowering_target import target_devices
 from brainevent._registry import register_primitive
 from brainevent._typing import KernelGenerator
@@ -350,7 +351,8 @@ class XLACustomKernel:
         Applies the same priority as lowering: the per-call *requested*
         backend, then the global :func:`~brainevent.config.set_backend`
         choice, then the per-primitive default (``'jax_raw'`` on GPU under
-        ``--xla_gpu_deterministic_ops``), then the first registered kernel.
+        ``--xla_gpu_deterministic_ops``, and in place of ``'numba'`` on CPU
+        when numba is not installed), then the first registered kernel.
         Unlike lowering, the query never warns and never raises, so call
         sites can use it to decide a route before the platform is known.
 
@@ -396,7 +398,9 @@ class XLACustomKernel:
         default, then the first registered kernel. On GPU, when ``XLA_FLAGS``
         sets ``--xla_gpu_deterministic_ops`` (:func:`xla_gpu_deterministic_ops`),
         the deterministic backend (``'jax_raw'``) replaces the per-primitive
-        default or first-registered kernel; explicit choices are kept.
+        default or first-registered kernel; explicit choices are kept. Likewise
+        on CPU, ``'jax_raw'`` replaces a default ``'numba'`` when numba is not
+        installed (it is only in the ``cpu`` extra).
 
         Parameters
         ----------
@@ -406,7 +410,8 @@ class XLACustomKernel:
             The ``backend=`` keyword of the call.
         warn : bool, optional
             Warn once about an ignored global backend, an undeterministic
-            default under the deterministic flag, or an arbitrary choice.
+            default under the deterministic flag, a missing numba, or an
+            arbitrary choice.
 
         Returns
         -------
@@ -473,6 +478,15 @@ class XLACustomKernel:
                     f"Set one explicitly with set_default('{platform}', <backend>)."
                 )
             backend = fallback_be
+        if platform == 'cpu' and backend == 'numba' and not numba_ffi.numba_installed and 'jax_raw' in kernels:
+            # numba is only in the ``cpu`` extra; a plain install still runs (#285).
+            if warn:
+                self._warn_backend_once(
+                    "numba is not installed, so brainevent runs its CPU kernels with the "
+                    "'jax_raw' backend. Install numba for the faster CPU kernels: "
+                    "pip install brainevent[cpu] (or pip install numba)."
+                )
+            return 'jax_raw'
         return backend
 
     def _abstract_eval(self, *ins, outs: Sequence[ShapeDtype], **kwargs):

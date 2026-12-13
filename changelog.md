@@ -7,6 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Event ops on CPU run when numba is not installed (#285). numba is only in
+  the `cpu` extra, so on a plain `pip install brainevent` a primitive whose
+  default CPU backend is `numba` now lowers with its `jax_raw` kernel and
+  warns once how to install numba (`pip install brainevent[cpu]`). An
+  explicit `backend='numba'`, per call or through
+  `brainevent.config.set_backend`, still raises.
+
 ## [0.5.0] - 2026-12-13
 
 A minor release with breaking changes: `HybridConfig` and the non-layout
