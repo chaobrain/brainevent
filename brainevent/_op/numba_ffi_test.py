@@ -1907,6 +1907,28 @@ class TestExitGuard:
             numba_ffi.jax.devices.return_value = on_b  # jax.clear_backends() made a new client
             numba_ffi._hold_cpu_client()
             held_b = extra()
+        assert held_a == (base[0] + 2, base[1])  # the module global and one raw hold, taken once
+        assert held_b == (base[0], base[1] + 2)  # a released, b held
+
+    @pytest.mark.skipif(
+        not hasattr(jax.config, 'jax_debug_leaked_clients_on_clear_backends'),
+        reason='this jax has no jax_debug_leaked_clients_on_clear_backends option',
+    )
+    def test_hold_releases_the_client_under_the_leaked_clients_debug_flag(self):
+        class Client:
+            pass
+        a = Client()
+        on_a = [mock.NonCallableMock(client=a)]
+
+        def extra():  # references beyond the local a (a plain int: no assert temporaries)
+            return sys.getrefcount(a) - 2
+
+        with mock.patch.object(numba_ffi, '_HELD_CPU_CLIENT', None), \
+                mock.patch.object(numba_ffi, '_CPU_HOLD_WANTED', False), \
+                mock.patch.object(numba_ffi.jax, 'devices', return_value=on_a):
+            base = extra()
+            numba_ffi._hold_cpu_client()
+            held = extra()
             jax.config.update('jax_debug_leaked_clients_on_clear_backends', True)
             try:
                 numba_ffi._hold_cpu_client()
@@ -1914,8 +1936,7 @@ class TestExitGuard:
                 jax.config.update('jax_debug_leaked_clients_on_clear_backends', False)
             released = extra()
             assert numba_ffi._HELD_CPU_CLIENT is None and numba_ffi._CPU_HOLD_WANTED
-        assert held_a == (base[0] + 2, base[1])  # the module global and one raw hold, taken once
-        assert held_b == (base[0], base[1] + 2)  # a released, b held
+        assert held == base + 2
         assert released == base  # nothing held under the debug flag
 
     @pytest.mark.parametrize('wanted', [False, True])
