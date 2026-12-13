@@ -2144,7 +2144,7 @@ class TestNativeEntry:
         np.testing.assert_array_equal(y, x)
 
 
-# --- #ISSUE: a kernel's first call does not run the numba compiler on an XLA thread
+# --- #280: a kernel's first call does not run the numba compiler on an XLA thread
 
 @pytest.mark.parametrize('parallel', [False, True])
 def test_the_calling_thread_compiles_the_kernel_and_its_entry(parallel):

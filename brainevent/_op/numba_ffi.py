@@ -1090,7 +1090,7 @@ class NumbaCpuFfiHandler:
         -----
         :func:`numba_kernel` calls this where the ``ffi_call`` is traced, so
         that the first call does not run the numba compiler on an XLA thread
-        (#ISSUE): numba's type inference enters ``warnings.catch_warnings``,
+        (#280): numba's type inference enters ``warnings.catch_warnings``,
         whose state is process-wide, and its exit there undoes a
         ``catch_warnings`` the caller opened meanwhile. Buffers of another
         dtype or rank at run time (a batched ``vmap_method``) still compile on
